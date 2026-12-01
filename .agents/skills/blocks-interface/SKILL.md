@@ -1,0 +1,10 @@
+---
+name: blocks-interface
+description: Design and implement Blocks screens directly in Kotlin Compose, including Home, Now Playing, the mini-player, Queue, Downloads, appearance tokens, and look recipes.
+---
+
+1. Read the relevant screen and the look engine section of [the architecture](../../../docs/architecture-proposal.md). Follow the existing playback and route state. Start design work directly in Compose using representative track, artwork, and queue states.
+2. State each screen's primary action and establish a clear visual order. On Now Playing, let artwork lead and make transport and seek easy to find. Keep the mini-player useful across navigation. Replace generic accents with a consistent palette, typography, shapes, spacing, and motion that work together. Use the native Compose design direction in [Mochy source and module research](../../../docs/mochy-module-research.md). Apply Blocks-owned visual tokens and check the project's Compose versions before using new APIs.
+3. Keep playback state and commands separate from composables. When look recipes are involved, render allowlisted pieces and actions through Compose. Keep the blocks manager, permissions, sign-in, backup, and restore-default controls under core ownership. Keep a native fallback for recipes that fail or exceed their limits.
+4. Use size-bounded artwork, lazy lists with stable keys, and spring motion limited to translation, scale, opacity, or clipping. Keep reduced-motion behavior useful. Check labels, control state, touch targets, and focus with [Android Accessibility](../android-accessibility/SKILL.md) for changed controls.
+5. Build with `./gradlew :app:android:assembleDebug :app:android:lintDebug` for Android. When a device or emulator is available, check the normal flow and inspect compact and wider layouts where relevant. Use [native interface review](../impeccable-native-review/SKILL.md) for a dedicated critique and [Compose performance](../jetpack-compose-performance/SKILL.md) when investigating rendering cost or jank.

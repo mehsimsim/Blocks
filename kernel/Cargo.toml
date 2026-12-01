@@ -1,0 +1,40 @@
+[package]
+name = "blocks-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+offline-modules = ["dep:wasmtime", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+wasmtime = { version = "=36.0.23", default-features = false, features = ["component-model", "cranelift", "runtime", "std"], optional = true }
+
+[dependencies.symphonia]
+version = "=0.6.1"
+default-features = false
+features = [
+    "aac", "aiff", "alac", "flac", "id3v2", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav",
+]
+
+[dependencies.ed25519-dalek]
+version = "=2.2.0"
+default-features = false
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+
+[[example]]
+name = "check_offline_lyrics"
+required-features = ["offline-modules"]

@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "contract": "0.1.0",
+  "id": "example.compact",
+  "name": "Compact Mini-player",
+  "author": "Blocks SDK",
+  "version": "1.0.0",
+  "parts": {
+    "look": {
+      "pages": {"mini-player": "look/mini-player.json"}
+    }
+  }
+}

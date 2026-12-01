@@ -1,0 +1,11 @@
+[package]
+name = "blocks-offline-lyrics-example"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "=0.46.0"

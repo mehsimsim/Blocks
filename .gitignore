@@ -1,0 +1,11 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+
+.kotlin/
+
+kernel/target/
+
+sdk/examples/offline-lyrics/target/

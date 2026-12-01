@@ -1,0 +1,224 @@
+package blocks:plugin@0.1.0;
+
+interface types {
+    enum job {
+        catalog,
+        account,
+        library,
+        sound,
+        info,
+        lyrics,
+        tracker,
+        download,
+        sync,
+        ui-extras,
+    }
+
+    record entity-ref {
+        endpoint: string,
+        id: string,
+    }
+
+    enum entity-kind { track, album, artist, playlist }
+
+    record track {
+        source: entity-ref,
+        title: string,
+        artists: list<string>,
+        album: option<string>,
+        duration-ms: option<u64>,
+        isrc: option<string>,
+        artwork-url: option<string>,
+    }
+
+    record collection {
+        source: entity-ref,
+        kind: entity-kind,
+        title: string,
+        subtitle: option<string>,
+        artwork-url: option<string>,
+    }
+
+    variant item { song(track), group(collection) }
+    record page-entry { value: item, playlist-entry-id: option<string> }
+    record page { entries: list<page-entry>, next-cursor: option<string> }
+    record shelf { title: string, items: list<item> }
+    record query { text: string, cursor: option<string> }
+    record entity-page { entity: entity-ref, cursor: option<string> }
+    record track-query { known: option<entity-ref>, metadata: track }
+
+    variant catalog-request {
+        home,
+        search(query),
+        suggest(string),
+        browse(entity-page),
+        radio(entity-page),
+        related(entity-page),
+    }
+
+    variant catalog-response { shelves(list<shelf>), results(page), suggestions(list<string>) }
+
+    record account-summary { id: string, label: string }
+    record account-list { entries: list<account-summary>, active-id: option<string> }
+    record login-link { url: string, attempt-id: string, expires-at-ms: u64 }
+    record device-code {
+        verification-url: string,
+        user-code: string,
+        attempt-id: string,
+        expires-at-ms: u64,
+        interval-ms: u32,
+    }
+    record login-callback { attempt-id: string, redirect-url: string }
+    variant account-request {
+        accounts,
+        begin,
+        complete(login-callback),
+        poll(string),
+        select(string),
+        sign-out(string),
+    }
+    variant account-response {
+        listed(account-list),
+        open-browser(login-link),
+        enter-code(device-code),
+        pending,
+        signed-in(account-summary),
+        done,
+    }
+
+    enum library-view { liked-tracks, saved-albums, playlists, followed-artists }
+    record library-query { view: library-view, cursor: option<string> }
+    variant library-change {
+        like-track(entity-ref),
+        unlike-track(entity-ref),
+        save-album(entity-ref),
+        unsave-album(entity-ref),
+        follow-artist(entity-ref),
+        unfollow-artist(entity-ref),
+        create-playlist(string),
+        rename-playlist(tuple<entity-ref, string>),
+        add-to-playlist(tuple<entity-ref, entity-ref>),
+        remove-from-playlist(tuple<entity-ref, string>),
+    }
+    record mutation { operation-id: string, change: library-change }
+    variant library-request { read(library-query), write(mutation) }
+    variant library-response { entries(page), applied(option<entity-ref>) }
+
+    record header { name: string, value: string }
+    record audio-stream {
+        url: string,
+        headers: list<header>,
+        codec: string,
+        bitrate-bps: option<u32>,
+        sample-rate-hz: option<u32>,
+        bit-depth: option<u16>,
+        expires-at-ms: option<u64>,
+    }
+    record song-info {
+        isrc: option<string>,
+        credits: list<string>,
+        artwork-url: option<string>,
+        genres: list<string>,
+        release-date: option<string>,
+    }
+    record timed-word { start-ms: u64, end-ms: option<u64>, text: string }
+    record timed-line {
+        start-ms: u64,
+        end-ms: option<u64>,
+        text: string,
+        words: list<timed-word>,
+    }
+    variant lyric-text { plain(string), timed(list<timed-line>) }
+    record lyric-version { language: option<string>, content: lyric-text }
+    record lyrics-result { original: lyric-version, translations: list<lyric-version> }
+    record play-event {
+        event-id: string,
+        song: track,
+        started-at-ms: u64,
+        listened-ms: u64,
+    }
+    record download-file { media: audio-stream, suggested-extension: string }
+
+    record sync-read { cursor: option<string> }
+    record sync-write { mutations: list<mutation> }
+    variant sync-request { pull(sync-read), push(sync-write) }
+    record sync-page { changes: list<mutation>, next-cursor: option<string> }
+    record mutation-rejected { operation-id: string, reason: string }
+    variant sync-response { pulled(sync-page), pushed(list<mutation-rejected>) }
+
+    record ui-action { name: string, arguments-json: string }
+    record ui-data-query { name: string, arguments-json: string }
+    variant ui-request { action(ui-action), data(ui-data-query) }
+    variant ui-response { done, json(string) }
+
+    variant request {
+        catalog(catalog-request),
+        account(account-request),
+        library(library-request),
+        sound(track-query),
+        info(track-query),
+        lyrics(track-query),
+        tracker(play-event),
+        download(track-query),
+        sync(sync-request),
+        ui-extras(ui-request),
+    }
+    variant response {
+        catalog(catalog-response),
+        account(account-response),
+        library(library-response),
+        sound(list<audio-stream>),
+        info(song-info),
+        lyrics(lyrics-result),
+        tracker,
+        download(download-file),
+        sync(sync-response),
+        ui-extras(ui-response),
+    }
+    enum error-code {
+        unsupported,
+        missing,
+        invalid-request,
+        unauthorized,
+        permission-denied,
+        rate-limited,
+        unavailable,
+        internal,
+    }
+    record failure { code: error-code, retry-after-ms: option<u64>, message: option<string> }
+}
+
+interface host {
+    use types.{header, failure};
+
+    enum http-method { get, head, post, put, patch, delete }
+    record http-request {
+        method: http-method,
+        url: string,
+        headers: list<header>,
+        body: list<u8>,
+    }
+    record http-response { status: u16, headers: list<header>, body: list<u8> }
+    enum log-level { debug, info, warn, error }
+
+    http: func(request: http-request) -> result<http-response, failure>;
+    storage-get: func(key: string) -> result<option<list<u8>>, failure>;
+    storage-put: func(key: string, value: list<u8>) -> result<_, failure>;
+    storage-delete: func(key: string) -> result<_, failure>;
+    secret-get: func(key: string) -> result<option<list<u8>>, failure>;
+    secret-put: func(key: string, value: list<u8>) -> result<_, failure>;
+    secret-delete: func(key: string) -> result<_, failure>;
+    evaluate-js: func(script: string, arguments-json: string) -> result<string, failure>;
+    now-ms: func() -> u64;
+    log: func(level: log-level, message: string);
+}
+
+interface implementation {
+    use types.{request, response, failure};
+    dispatch: func(endpoint: string, payload: request) -> result<response, failure>;
+}
+
+world block {
+    import host;
+    export implementation;
+}
