@@ -9,6 +9,10 @@ import org.json.JSONObject
 
 internal class CollectionStore(context: Context) : SQLiteOpenHelper(context, "collection.db", null, 2) {
     data class Playlist(val id: Long, val name: String, val entries: List<QueueEntry>)
+    data class SavedPlaylist(val name: String, val uris: List<String>)
+    data class Listen(val uri: String, val playedAt: Long, val count: Int)
+    data class Backup(val playlists: List<SavedPlaylist>, val favorites: Set<String>, val history: List<Listen>)
+
     data class Snapshot(
         val favorites: Set<String> = emptySet(),
         val recent: List<Song> = emptyList(),
@@ -61,6 +65,83 @@ internal class CollectionStore(context: Context) : SQLiteOpenHelper(context, "co
             }
         }
         return Snapshot(favorites, plays("played_at DESC"), plays("count DESC, played_at DESC"), playlists)
+    }
+
+    fun backup(): Backup {
+        val db = readableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            val playlists = db.rawQuery("SELECT name, tracks FROM playlist ORDER BY id", null).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) {
+                        add(SavedPlaylist(cursor.getString(0), readEntries(cursor.getString(1)).map { it.song.uri }))
+                    }
+                }
+            }
+            val favorites = db.rawQuery("SELECT uri FROM favorite", null).use { cursor ->
+                buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
+            }
+            val history = db.rawQuery("SELECT uri, played_at, count FROM listen", null).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(Listen(cursor.getString(0), cursor.getLong(1), cursor.getInt(2)))
+                }
+            }
+            db.setTransactionSuccessful()
+            return Backup(playlists, favorites, history)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun restore(backup: Backup, tracks: Map<String, Song>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val knownLists = db.rawQuery("SELECT name, tracks FROM playlist", null).use { cursor ->
+                buildMap {
+                    while (cursor.moveToNext()) {
+                        put(cursor.getString(0).lowercase(java.util.Locale.ROOT), readEntries(cursor.getString(1)).map { it.song.uri })
+                    }
+                }.toMutableMap()
+            }
+            for (playlist in backup.playlists) {
+                val songs = playlist.uris.mapNotNull(tracks::get)
+                if (songs.isEmpty()) continue
+                val uris = songs.map(Song::uri)
+                var name = playlist.name
+                var version = 2
+                while (true) {
+                    val key = name.lowercase(java.util.Locale.ROOT)
+                    val existing = knownLists[key]
+                    if (existing == uris) break
+                    if (existing == null) {
+                        savePlaylist(name, songs)
+                        knownLists[key] = uris
+                        break
+                    }
+                    val suffix = " ($version)"
+                    name = playlist.name.take(60 - suffix.length) + suffix
+                    version++
+                }
+            }
+            for (uri in backup.favorites) tracks[uri]?.let { setFavorite(it.uri, true) }
+            for (listen in backup.history) {
+                val song = tracks[listen.uri] ?: continue
+                val serialized = SongJson.write(song).toString()
+                db.insertWithOnConflict("listen", null, ContentValues().apply {
+                    put("uri", song.uri)
+                    put("song", serialized)
+                    put("played_at", listen.playedAt)
+                    put("count", listen.count)
+                }, SQLiteDatabase.CONFLICT_IGNORE)
+                db.execSQL("UPDATE listen SET song = CASE WHEN played_at < ? THEN ? ELSE song END, " +
+                    "played_at = max(played_at, ?), count = max(count, ?) WHERE uri = ?",
+                    arrayOf(listen.playedAt, serialized, listen.playedAt, listen.count, song.uri))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun setFavorite(uri: String, favorite: Boolean) {

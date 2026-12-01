@@ -1,10 +1,16 @@
 package app.blocks
 
+import android.animation.ValueAnimator
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -16,6 +22,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -28,12 +35,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @androidx.annotation.OptIn(UnstableApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PlayerScreen(
     song: Song,
     player: MediaController?,
     playing: Boolean,
-    position: Long,
+    position: () -> Long,
     duration: Long,
     shuffle: Boolean,
     repeat: Int,
@@ -42,7 +50,9 @@ internal fun PlayerScreen(
     extras: Bundle,
     favorite: Boolean,
     toggleFavorite: () -> Unit,
+    share: (() -> Unit)?,
     lookupLyrics: suspend (Song) -> ModuleLyrics?,
+    reduceMotion: Boolean,
 ) {
     val context = LocalContext.current.applicationContext
     var inspecting by rememberSaveable { mutableStateOf(false) }
@@ -133,7 +143,7 @@ internal fun PlayerScreen(
     val progress: @Composable () -> Unit = {
         Column {
             Slider(
-                value = seeking ?: position.coerceIn(0, duration.coerceAtLeast(0)).toFloat(),
+                value = seeking ?: position().coerceIn(0, duration.coerceAtLeast(0)).toFloat(),
                 onValueChange = { seeking = it },
                 onValueChangeFinished = {
                     seeking?.let { player?.seekTo(it.toLong()) }
@@ -143,22 +153,25 @@ internal fun PlayerScreen(
                 enabled = duration > 0 && player?.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM) == true,
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(time(seeking?.toLong() ?: position), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(time(seeking?.toLong() ?: position()), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(time(duration), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
     val transport: @Composable () -> Unit = {
         Column {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { player?.seekToPrevious() }) { Text("Previous") }
-                Button(onClick = playPause, modifier = Modifier.heightIn(min = 54.dp)) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                TextButton(onClick = { player?.seekToPrevious() }, modifier = Modifier.align(Alignment.CenterVertically)) {
+                    Text("Previous")
+                }
+                Button(onClick = playPause, modifier = Modifier.heightIn(min = 54.dp).align(Alignment.CenterVertically)) {
                     Text(if (playing) "Pause" else "Play")
                 }
-                TextButton(onClick = { player?.seekToNext() }) { Text("Next") }
+                TextButton(onClick = { player?.seekToNext() }, modifier = Modifier.align(Alignment.CenterVertically)) {
+                    Text("Next")
+                }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(shuffle, onClick = { player?.shuffleModeEnabled = !shuffle }, label = { Text("Shuffle") })
                 FilterChip(repeat != Player.REPEAT_MODE_OFF, onClick = { player?.repeatMode = (repeat + 1) % 3 },
                     label = { Text(when (repeat) {
@@ -167,9 +180,10 @@ internal fun PlayerScreen(
                         else -> "Repeat"
                     }) })
             }
-            Row {
+            FlowRow {
                 TextButton(onClick = { inspecting = true }) { Text("Signal path") }
                 TextButton(onClick = { playbackSettings = true }, enabled = player != null) { Text("Playback options") }
+                if (share != null) TextButton(onClick = share) { Text("Share") }
             }
         }
     }
@@ -187,22 +201,60 @@ internal fun PlayerScreen(
             }
         }
     } else {
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(16.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
-            item(key = "artwork", contentType = "artwork") {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    TrackArtwork(song, Modifier.widthIn(max = 430.dp).fillMaxWidth().aspectRatio(1f)
-                        .clip(RoundedCornerShape(24.dp)), 960)
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val split = maxWidth >= 580.dp
+            val coverSize = if (split) 380.dp else 430.dp
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(bottom = 16.dp)) {
+                if (split) {
+                    item(key = "wide-player") {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(30.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(0.9f), contentAlignment = Alignment.Center) {
+                                PlaybackArtwork(song, playing && !reduceMotion, coverSize)
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                trackTitle()
+                                progress()
+                                transport()
+                                lyricsButton()
+                            }
+                        }
+                    }
+                } else {
+                    item(key = "artwork", contentType = "artwork") {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            PlaybackArtwork(song, playing && !reduceMotion, coverSize)
+                        }
+                    }
+                    item(key = "title") { trackTitle() }
+                    item(key = "progress") { progress() }
+                    item(key = "transport") { transport() }
+                    item(key = "lyrics") { lyricsButton() }
                 }
             }
-            item(key = "title") { trackTitle() }
-            item(key = "progress") { progress() }
-            item(key = "transport") { transport() }
-            item(key = "lyrics") { lyricsButton() }
         }
     }
 }
 
+@Composable
+private fun PlaybackArtwork(song: Song, motion: Boolean, maxWidth: androidx.compose.ui.unit.Dp) {
+    val animate = motion && ValueAnimator.areAnimatorsEnabled()
+    val layer = if (animate) {
+        val transition = rememberInfiniteTransition(label = "Artwork")
+        val scale = transition.animateFloat(0.968f, 0.994f,
+            infiniteRepeatable(tween(2800), RepeatMode.Reverse), label = "Artwork breathing")
+        Modifier.graphicsLayer {
+            scaleX = scale.value
+            scaleY = scale.value
+        }
+    } else Modifier
+    TrackArtwork(song, Modifier.widthIn(max = maxWidth).fillMaxWidth().aspectRatio(1f)
+        .then(layer).clip(RoundedCornerShape(24.dp)), 960)
+}
+
 @androidx.annotation.OptIn(UnstableApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PlaybackOptions(player: MediaController, extras: Bundle, close: () -> Unit) {
     var rate by remember(player) { mutableFloatStateOf(player.playbackParameters.speed) }
@@ -229,7 +281,7 @@ private fun PlaybackOptions(player: MediaController, extras: Bundle, close: () -
             LazyColumn {
                 item {
                     Text("Speed")
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         for (speed in listOf(0.75f, 1f, 1.25f, 1.5f)) {
                             FilterChip(rate == speed, onClick = { player.setPlaybackSpeed(speed); rate = speed },
                                 label = { Text("${speed}×") },
@@ -282,7 +334,7 @@ private fun PlaybackOptions(player: MediaController, extras: Bundle, close: () -
 }
 
 @Composable
-private fun LyricsDialog(lyrics: LocalLyrics?, publisher: String?, loaded: Boolean, position: Long, seek: (Long) -> Unit, close: () -> Unit) {
+private fun LyricsDialog(lyrics: LocalLyrics?, publisher: String?, loaded: Boolean, position: () -> Long, seek: (Long) -> Unit, close: () -> Unit) {
     AlertDialog(
         onDismissRequest = close,
         title = {
@@ -298,8 +350,12 @@ private fun LyricsDialog(lyrics: LocalLyrics?, publisher: String?, loaded: Boole
                 lyrics == null -> Text("No lyrics found for this track.")
                 lines.isEmpty() -> LazyColumn { item { Text(lyrics.plain) } }
                 else -> {
-                    val search = lines.binarySearchBy(position, selector = LyricLine::timeMs)
-                    val active = if (search >= 0) search else -search - 2
+                    val active by remember(lines, position) {
+                        derivedStateOf {
+                            val search = lines.binarySearchBy(position(), selector = LyricLine::timeMs)
+                            if (search >= 0) search else -search - 2
+                        }
+                    }
                     val list = rememberLazyListState()
                     LaunchedEffect(active) { if (active >= 0) list.scrollToItem((active - 2).coerceAtLeast(0)) }
                     LazyColumn(state = list) {

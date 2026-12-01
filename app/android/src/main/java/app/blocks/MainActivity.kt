@@ -1,8 +1,10 @@
 package app.blocks
 
 import android.content.ComponentName
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -10,21 +12,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import java.io.File
 import androidx.core.content.ContextCompat
@@ -78,15 +74,20 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Section { Home, Library, Queue, Downloads, Player, Blocks }
-private val mainSections = listOf(Section.Home, Section.Library, Section.Queue, Section.Downloads)
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BlocksScreen(player: MediaController?, connectionError: Boolean, extras: Bundle) {
     val catalog = remember(extras) { QueueCatalog.from(extras) }
-    val context = LocalContext.current.applicationContext
+    val activity = LocalContext.current
+    val context = activity.applicationContext
     val store = remember(context) { MusicStore(context) }
     val local = remember(context) { LocalMusic(context) }
+    val preferences = remember(context) { context.getSharedPreferences("appearance", Context.MODE_PRIVATE) }
+    var reduceMotion by remember { mutableStateOf(preferences.getBoolean("reduce-motion", false)) }
+    fun setReduceMotion(value: Boolean) {
+        reduceMotion = value
+        preferences.edit().putBoolean("reduce-motion", value).apply()
+    }
     val scope = rememberCoroutineScope()
     val messages = remember { SnackbarHostState() }
     val blocks = remember(context) {
@@ -96,6 +97,8 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
     var packages by remember(blocks) { mutableStateOf(emptyList<BlockLibrary.Installed>()) }
     var staged by remember(blocks) { mutableStateOf<BlockLibrary.Staged?>(null) }
     var packageBusy by remember(blocks) { mutableStateOf(true) }
+    var backupBusy by remember { mutableStateOf(false) }
+    var restorePending by remember { mutableStateOf<LibraryBackup?>(null) }
     LaunchedEffect(blocks) {
         try {
             packages = withContext(Dispatchers.IO) { blocks.list() }
@@ -108,7 +111,7 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
         }
     }
     fun updatePackages(after: () -> Unit = {}, operation: () -> Unit) {
-        if (packageBusy) return
+        if (packageBusy || backupBusy) return
         scope.launch {
             packageBusy = true
             try {
@@ -128,17 +131,13 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
             }
         }
     }
-    val chooseBlock = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && !packageBusy) scope.launch {
-            packageBusy = true
+    fun stagePackage(operation: suspend () -> BlockLibrary.Staged) {
+        if (packageBusy || backupBusy || staged != null) return
+        packageBusy = true
+        scope.launch {
             var candidate: BlockLibrary.Staged? = null
             try {
-                staged = withContext(Dispatchers.IO) {
-                    require(uri.scheme == "content")
-                    requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
-                        blocks.stage(input).also { candidate = it }
-                    }
-                }
+                staged = withContext(Dispatchers.IO) { operation().also { candidate = it } }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -155,6 +154,12 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
             }
         }
     }
+    val chooseBlock = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) stagePackage {
+            require(uri.scheme == "content")
+            requireNotNull(context.contentResolver.openInputStream(uri)).use(blocks::stage)
+        }
+    }
     DisposableEffect(staged) {
         val candidate = staged
         onDispose { candidate?.let(blocks::discard) }
@@ -168,10 +173,13 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
         previousSection = section
         section = Section.Player
     }
-    BackHandler(enabled = section == Section.Player) { section = previousSection }
+    BackHandler(enabled = section in setOf(Section.Player, Section.Blocks, Section.Settings)) {
+        section = if (section == Section.Player) previousSection else Section.Home
+    }
     var queue by remember(player) { mutableStateOf(player?.snapshot() ?: QueueSnapshot()) }
     var isPlaying by remember(player) { mutableStateOf(player?.playWhenReady == true) }
     var position by remember(player) { mutableLongStateOf(player?.currentPosition ?: 0) }
+    val readPosition = remember(player) { { position } }
     var duration by remember(player) { mutableLongStateOf(0) }
     val current = queue.entries.getOrNull(queue.index)?.song
     val songs = remember(libraries) { libraries.values.flatten().distinctBy(Song::uri) }
@@ -232,11 +240,93 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
         libraryLoaded = true
     }
 
-    fun refreshFolders(added: android.net.Uri? = null) {
-        if (scanning) return
-        val snapshot = libraries
+    fun runBackup(errorMessage: String, operation: suspend () -> Unit) {
+        if (scanning || backupBusy || packageBusy || !libraryLoaded) return
+        backupBusy = true
         scope.launch {
-            scanning = true
+            try {
+                operation()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val detail = error.message?.takeUnless { it == "Failed requirement." }
+                launch { messages.showSnackbar(if (error is IllegalArgumentException && detail != null) detail else errorMessage) }
+            } finally {
+                backupBusy = false
+            }
+        }
+    }
+    val saveBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) runBackup("Couldn’t save your backup.") {
+            val folders = libraries
+            val motion = reduceMotion
+            withContext(Dispatchers.IO) {
+                val installed = blocks.list().mapNotNull { entry ->
+                    entry.block?.let { SavedModule(it.id, it.fingerprint, it.version, entry.selected) }
+                }
+                val backup = LibraryBackup(folders, CollectionStore(context).use { it.backup() }, motion,
+                    installed, blocks.lyricsOrder())
+                check(uri.scheme == "content")
+                checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use(backup::write)
+            }
+            scope.launch { messages.showSnackbar("Backup saved.") }
+        }
+    }
+    val openBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) runBackup("Couldn’t read that Blocks backup.") {
+            restorePending = withContext(Dispatchers.IO) {
+                check(uri.scheme == "content")
+                checkNotNull(context.contentResolver.openInputStream(uri)).use(LibraryBackup::read)
+            }
+        }
+    }
+    fun restoreBackup(backup: LibraryBackup) {
+        restorePending = null
+        runBackup("Couldn’t finish restoring the backup. You can retry safely.") {
+            val live = libraries
+            val (updated, skippedFolders) = withContext(Dispatchers.IO) {
+                val granted = LibraryBackup.grantedRoots(context.contentResolver)
+                val combined = live.toMutableMap()
+                var skipped = 0
+                for (root in backup.library.keys) {
+                    if (root !in granted) {
+                        skipped++
+                    } else if (root !in live || live.getValue(root).isEmpty()) {
+                        try {
+                            combined[root] = local.scan(Uri.parse(root))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            skipped++
+                        }
+                    }
+                }
+                // Match backup references against Android's actual indexed documents.
+                val playable = backup.matchTracks(combined.filterKeys(granted::contains).values.asSequence().flatten())
+                CollectionStore(context).use { it.restore(backup.collection, playable) }
+                store.saveLibraries(combined)
+                combined to skipped
+            }
+            libraries = updated
+            collectionRevision += 1
+            setReduceMotion(backup.reduceMotion)
+            val (skippedModules, installed) = withContext(Dispatchers.IO) {
+                blocks.restoreAppearance(backup.modules, backup.lyricsOrder) to blocks.list()
+            }
+            packages = installed
+            val details = listOfNotNull(
+                if (skippedFolders > 0) "$skippedFolders music folder(s) need access." else null,
+                if (skippedModules > 0) "$skippedModules add-on(s) didn’t match installed copies." else null,
+            )
+            scope.launch { messages.showSnackbar((listOf("Backup restored.") + details).joinToString(" ")) }
+        }
+    }
+
+    fun refreshFolders(added: Uri? = null, onlyRoot: String? = null) {
+        if (scanning || backupBusy || !libraryLoaded) return
+        val snapshot = libraries
+        scanning = true
+        scope.launch {
             try {
                 val (updated, failures) = withContext(Dispatchers.IO) {
                     val refreshed = snapshot.toMutableMap()
@@ -244,13 +334,19 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
                     if (added != null) {
                         context.contentResolver.takePersistableUriPermission(added, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    val roots = if (added != null) listOf(added.toString()) else snapshot.keys.toList()
+                    val roots = when {
+                        added != null -> listOf(added.toString())
+                        onlyRoot != null -> listOf(onlyRoot)
+                        else -> snapshot.keys.toList()
+                    }
                     for (root in roots) {
                         try {
-                            refreshed[root] = local.scan(android.net.Uri.parse(root), snapshot[root].orEmpty())
+                            refreshed[root] = local.scan(Uri.parse(root), snapshot[root].orEmpty())
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
+                            // Keep the root visible so it can be rescanned or removed.
+                            refreshed.putIfAbsent(root, emptyList())
                             failed += 1
                         }
                     }
@@ -259,14 +355,14 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
                 }
                 libraries = updated
                 if (failures > 0) {
-                    messages.showSnackbar("Couldn’t scan $failures folder(s). Check access and try again.")
+                    launch { messages.showSnackbar("Couldn’t scan $failures folder(s). Check access and try again.") }
                 } else if (added != null && updated[added.toString()].isNullOrEmpty()) {
-                    messages.showSnackbar("No audio files found in that folder.")
+                    launch { messages.showSnackbar("No audio files found in that folder.") }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                messages.showSnackbar("Couldn’t scan that folder. Check access and try again.")
+                launch { messages.showSnackbar("Couldn’t scan that folder. Check access and try again.") }
             } finally {
                 scanning = false
             }
@@ -274,6 +370,26 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) refreshFolders(uri)
+    }
+    fun removeFolder(root: String) {
+        if (scanning || backupBusy || root !in libraries) return
+        val updated = libraries - root
+        scanning = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    store.saveLibraries(updated)
+                    runCatching { context.contentResolver.releasePersistableUriPermission(Uri.parse(root), Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                }
+                libraries = updated
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                launch { messages.showSnackbar("Couldn’t remove that folder.") }
+            } finally {
+                scanning = false
+            }
+        }
     }
 
     DisposableEffect(player) {
@@ -324,6 +440,56 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
         player.play()
     }
 
+    var pendingFile by rememberSaveable { mutableStateOf<String?>(null) }
+    val openFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                require(uri.scheme == "content")
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                pendingFile = uri.toString()
+            } catch (_: Exception) {
+                scope.launch { messages.showSnackbar("Couldn’t access that audio file.") }
+            }
+        }
+    }
+    LaunchedEffect(player, pendingFile) {
+        val uri = pendingFile?.let(Uri::parse) ?: return@LaunchedEffect
+        if (player == null) return@LaunchedEffect
+        try {
+            val track = withContext(Dispatchers.IO) { local.readSelectedSong(uri) }
+            playFrom(listOf(track), 0)
+            if (section != Section.Player) openPlayer()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val message = if (error is IllegalArgumentException) "Choose a supported audio file." else "Couldn’t open that audio file."
+            scope.launch { messages.showSnackbar(message) }
+        }
+        pendingFile = null
+    }
+    fun shareTrack(song: Song) {
+        val uri = Uri.parse(song.uri)
+        if (uri.scheme != "content") return
+        scope.launch {
+            try {
+                val mime = withContext(Dispatchers.IO) {
+                    context.contentResolver.getType(uri)?.takeIf { it.startsWith("audio/") } ?: "audio/*"
+                }
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newRawUri(song.title, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                activity.startActivity(Intent.createChooser(send, "Share audio file"))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                messages.showSnackbar("Couldn’t share that audio file.")
+            }
+        }
+    }
+
     fun addTrack(song: Song, next: Boolean) {
         player ?: return
         val args = Bundle().apply {
@@ -337,7 +503,7 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
         }, ContextCompat.getMainExecutor(context))
     }
 
-    fun editQueue(action: QueueAction, id: String, name: String, offset: Int) {
+    fun editQueue(action: QueueAction, id: String, name: String, offset: Int, selected: List<String> = emptyList(), target: String? = null) {
         player ?: return
         val args = Bundle().apply {
             putString("action", action.name)
@@ -345,6 +511,8 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
             putString("id", id)
             putString("name", name)
             putInt("offset", offset)
+            if (target != null) putString("target", target)
+            if (selected.isNotEmpty()) putStringArrayList("selected", ArrayList(selected))
         }
         val request = player.sendCustomCommand(queueCommand, args)
         request.addListener({
@@ -355,10 +523,23 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
 
     fun choice(choice: BlockChoice) = packages.firstOrNull { choice in it.selected }?.block
     val theme = choice(BlockChoice.Theme)?.theme ?: BlockTheme(emptyMap())
+    val upcoming = remember(player, queue.entries, queue.index, queue.shuffle, queue.repeat) {
+        player?.currentTimeline?.let { upcomingTracks(it, queue) }.orEmpty()
+    }
+    val next = player?.takeIf { it.hasNextMediaItem() }?.let { { it.seekToNextMediaItem() } }
     val homeLook = choice(BlockChoice.Home)?.home
     val playerLook = choice(BlockChoice.Player)?.player
     val miniLook = choice(BlockChoice.MiniPlayer)?.miniPlayer
-    MaterialTheme(colorScheme = if (section == Section.Blocks) BlockTheme(emptyMap()).scheme() else theme.scheme()) {
+    MaterialTheme(colorScheme = if (section == Section.Blocks || section == Section.Settings) BlockTheme(emptyMap()).scheme() else theme.scheme()) {
+        restorePending?.let { candidate ->
+            AlertDialog(
+                onDismissRequest = { restorePending = null },
+                title = { Text("Restore backup?") },
+                text = { Text("Merge playlists, favorites, and listening history for accessible music. Appearance changes apply to compatible installed add-ons.") },
+                confirmButton = { TextButton(onClick = { restoreBackup(candidate) }) { Text("Restore") } },
+                dismissButton = { TextButton(onClick = { restorePending = null }) { Text("Cancel") } },
+            )
+        }
         importPending?.let { candidate ->
             val title = if (candidate.skipped == 0) "Import playlist" else "Import ${candidate.tracks.size} matched tracks"
             PlaylistNameDialog(title, candidate.name, { name ->
@@ -369,63 +550,56 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
             }, details = if (candidate.skipped == 0) null
                 else "${candidate.skipped} entries couldn’t be matched to your music folders.") { importPending = null }
         }
-        Scaffold(
-            snackbarHost = { SnackbarHost(messages) },
-            bottomBar = {
-                Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).navigationBarsPadding()) {
-                    if (current != null && section != Section.Player) {
-                        MiniPlayer(current, miniLook.takeUnless { section == Section.Blocks }, isPlaying,
-                            open = ::openPlayer, playPause = ::playPause,
-                            next = if (player?.hasNextMediaItem() == true) ({ player.seekToNextMediaItem() }) else null)
-                    }
-                    Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 10.dp, vertical = 4.dp)) {
-                        for (item in mainSections) {
-                            val selected = section == item
-                            val color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                            Column(
-                                Modifier.weight(1f).heightIn(min = 52.dp).clip(RoundedCornerShape(14.dp))
-                                    .selectable(selected = selected, role = Role.Tab, onClick = { section = item })
-                                    .padding(vertical = 5.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center,
-                            ) {
-                                Text(
-                                    when (item) {
-                                        Section.Home -> "⌂"
-                                        Section.Library -> "♫"
-                                        Section.Queue -> "≡"
-                                        Section.Downloads -> "↓"
-                                        else -> ""
-                                    }, color = color, style = MaterialTheme.typography.titleLarge,
-                                    modifier = Modifier.clearAndSetSemantics {},
-                                )
-                                Text(item.name, color = color, style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
+        AdaptiveShell(
+            section,
+            if (section == Section.Player) previousSection else section,
+            messages,
+            navigate = { section = it },
+            mini = {
+                if (current != null && section != Section.Player) {
+                    MiniPlayer(current, miniLook.takeUnless { section == Section.Blocks || section == Section.Settings },
+                        isPlaying, open = ::openPlayer, playPause = ::playPause, next = next)
                 }
             },
-        ) { insets ->
-            Column(Modifier.fillMaxSize().padding(insets).padding(horizontal = 20.dp)) {
+            hasTrack = current != null,
+            playbackPane = {
+                current?.let { track ->
+                    PlaybackPane(track, player != null, isPlaying, upcoming, miniLook,
+                        ::playPause, ::openPlayer, { section = Section.Queue }, next,
+                        play = { editQueue(QueueAction.Play, it.id, "", 0) })
+                }
+            },
+        ) { hasPlaybackPane ->
+            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
                 if (section == Section.Player) {
                     TextButton(onClick = { section = previousSection }) { Text("Back") }
+                } else if (section == Section.Home) {
+                    FlowRow(Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.Center) {
+                        Text(section.title, style = MaterialTheme.typography.headlineLarge,
+                            modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() })
+                        TextButton(onClick = { section = Section.Blocks }) { Text("Add-ons") }
+                        TextButton(onClick = { section = Section.Settings }) { Text("Settings") }
+                    }
                 } else {
                     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(section.name, style = MaterialTheme.typography.headlineLarge, modifier = Modifier.weight(1f))
-                        if (section == Section.Home) TextButton(onClick = { section = Section.Blocks }) { Text("Add-ons") }
+                        Text(section.title, style = MaterialTheme.typography.headlineLarge,
+                            modifier = Modifier.weight(1f).semantics { heading() })
+                        if (section == Section.Settings) TextButton(onClick = { section = Section.Home }) { Text("Back") }
                         if (section == Section.Blocks) TextButton(onClick = { section = Section.Home }) { Text("Back") }
                     }
                 }
                 if (connectionError) Text("Playback service unavailable. Reopen Blocks to reconnect.", color = MaterialTheme.colorScheme.error)
                 when (section) {
                     Section.Home -> if (homeLook == null) {
-                        HomeScreen(songs, current, collection.recent, player != null, ::openPlayer,
+                        HomeScreen(songs, if (hasPlaybackPane) null else current, collection.recent, player != null, ::openPlayer,
                             openLibrary = { section = Section.Library }, play = ::playFrom)
                     } else {
                         RenderLook(homeLook, songs, collection.recent, current, ::playFrom)
                     }
                     Section.Blocks -> BlocksManager(
-                        packages, staged, packageBusy, choose = { chooseBlock.launch(arrayOf("*/*")) },
+                        packages, staged, packageBusy || backupBusy, choose = { chooseBlock.launch(arrayOf("*/*")) },
+                        download = { link -> stagePackage { blocks.stageFromLink(link) } },
                         install = {
                             staged?.let { candidate ->
                                 updatePackages(after = { staged = null }) { blocks.install(candidate) }
@@ -440,10 +614,12 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
                         moveLyricsEarlier = { source -> updatePackages { blocks.moveLyricsEarlier(source) } },
                     )
                     Section.Library -> LibraryScreen(
-                        songs, scanning, libraryLoaded, player != null,
+                        songs, scanning || backupBusy, libraryLoaded, player != null,
                         openFolder = { picker.launch(null) }, refresh = { refreshFolders() }, hasFolders = libraries.isNotEmpty(),
+                        openFile = { openFile.launch(arrayOf("audio/*", "application/octet-stream")) },
                         playFrom = ::playFrom, addTrack = ::addTrack,
                         favorites = collection.favorites, mostPlayed = collection.mostPlayed, favorite = ::setFavorite,
+                        share = ::shareTrack,
                         playlists = collection.playlists,
                         importPlaylist = { importPlaylist.launch(arrayOf("*/*")) },
                         exportPlaylist = { playlist ->
@@ -464,11 +640,24 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
                         Text("Choose a track from your library.")
                     } else {
                         PlayerScreen(
-                            current, player, isPlaying, position, duration, queue.shuffle, queue.repeat, ::playPause, playerLook, extras, current.uri in collection.favorites, { setFavorite(current) },
-                            lookupLyrics = blocks::findModuleLyrics,
+                            current, player, isPlaying, readPosition, duration, queue.shuffle, queue.repeat, ::playPause,
+                            playerLook, extras, current.uri in collection.favorites, { setFavorite(current) },
+                            share = { shareTrack(current) }.takeIf { Uri.parse(current.uri).scheme == "content" },
+                            lookupLyrics = blocks::findModuleLyrics, reduceMotion = reduceMotion,
                         )
                     }
-                    Section.Queue -> QueueScreen(queue, catalog, player != null, ::editQueue, ::savePlaylist)
+                    Section.Queue -> QueueScreen(
+                        queue, catalog, player != null,
+                        edit = { action, id, name, offset, selected -> editQueue(action, id, name, offset, selected) },
+                        moveTo = { id, target -> editQueue(QueueAction.MoveTo, id, "", 0, target = target) },
+                        savePlaylist = ::savePlaylist,
+                    )
+                    Section.Settings -> SettingsScreen(
+                        reduceMotion, ::setReduceMotion, libraries, scanning, libraryLoaded, backupBusy, !packageBusy,
+                        addFolder = { picker.launch(null) }, rescan = { refreshFolders(onlyRoot = it) },
+                        remove = ::removeFolder, export = { saveBackup.launch("Blocks-backup.json") },
+                        import = { openBackup.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) },
+                    )
                     Section.Downloads -> DownloadsScreen(player != null, messages) { playFrom(listOf(it), 0) }
                 }
             }

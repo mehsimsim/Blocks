@@ -203,6 +203,25 @@ internal class BlockLibrary(
         source in catalog.lyrics && catalog.records[source.id]?.active?.digest == digest
     }
 
+    fun restoreAppearance(modules: List<SavedModule>, order: List<LyricsSource>): Int = synchronized(lock) {
+        val catalog = readCatalog()
+        val supported = modules.mapNotNull { saved ->
+            val record = catalog.records[saved.id] ?: return@mapNotNull null
+            if (record.fingerprint != saved.fingerprint) return@mapNotNull null
+            val block = verified(saved.id, record, record.active) ?: return@mapNotNull null
+            saved.id to saved.choices.intersect(block.choices)
+        }.toMap()
+        val choices = supported.flatMap { (id, surfaces) -> surfaces.map { it to id } }.toMap()
+        val requested = modules.flatMap { it.choices }.toSet()
+        val acceptedOrder = order.filter { it.id in supported && it in catalog.lyrics }.distinct()
+        val updated = catalog.copy(
+            choices = catalog.choices.filterKeys(requested::contains) + choices,
+            lyrics = acceptedOrder + catalog.lyrics.filterNot(acceptedOrder::contains),
+        )
+        if (updated != catalog) writeCatalog(updated)
+        modules.count { it.id !in supported }
+    }
+
     fun restoreDefault() = synchronized(lock) {
         writeCatalog(readCatalog().copy(choices = emptyMap()))
     }

@@ -14,6 +14,12 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 
 Install `app/android/build/outputs/apk/debug/android-debug.apk` on Android 8.0 or newer. In **Library → Add folder**, select a music folder. Tap a track to play and use **Queue** to create, duplicate, reorder, and switch independently saved queues. Starting a track from outside Queue uses the main queue. Save any queue as a playlist, then manage or export it from **Library → Playlists**. Open Now Playing from Home or the mini player. **Signal path** shows the file format, decoder, and Android AudioTrack configuration once playback has started. Now Playing also opens local lyrics and playback options for speed and sleep timers.
 
+**Library → Open file** plays a single audio document. Use **Options** on a library track or **Share** in Now Playing to share an audio file through Android. In **Queue → Manage**, select multiple tracks to remove them or clear the active queue. Visible tracks can be reordered with their drag handles. The track edit menu also has up, down, top, and bottom actions.
+
+The Android layout uses bottom tabs on phones and a navigation rail in wider windows. Large windows show Now Playing and the upcoming order beside the current section. The full player uses side-by-side artwork and controls when the window has room.
+
+**Home → Settings** manages music folders, reduced motion, and a versioned JSON backup. Backups store the folder index, playlists, favorites, listening history, and compatible add-on selections and offline lyrics priority. Add your music folders before restoring. Restore matches authorized library tracks and merges collection data. Audio files, live queues, account secrets, add-on packages, and their permissions stay outside the backup.
+
 **Downloads → Add download** accepts direct HTTPS audio links with a supported filename extension. Android manages background transfer and stores completed tracks in the app's music directory. Open a completed track from Downloads to play it offline or save a copy to another folder.
 
 ## Build a GitHub release
@@ -31,7 +37,7 @@ Keep using the same signing key across releases. With all four secrets unset, th
 
 ## Add-ons
 
-Open **Home → Add-ons** to install a signed package, choose an independent Home, player, mini-player, or theme, and restore the default appearance. Verified updates retain one prior release for offline recovery. The guide includes a package you can create with the SDK packer and describes future source, metadata, and download endpoints. [Module author guide](docs/module-author-guide.md)
+Open **Home → Add-ons** to install a signed package from a file or HTTPS link, choose an independent Home, player, mini-player, or theme, and restore the default appearance. Verified updates retain one prior release for offline recovery. The guide includes a package you can create with the SDK packer and describes future source, metadata, and download endpoints. [Module author guide](docs/module-author-guide.md)
 
 ## Audio
 

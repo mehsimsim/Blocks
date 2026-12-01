@@ -239,7 +239,34 @@ class PlaybackService : MediaSessionService() {
                 catalog = catalog.copy(queues = catalog.queues.filter { it.id != id })
                 store.saveCatalog(catalog, removed = id)
             }
-            QueueAction.Play, QueueAction.Move, QueueAction.Remove -> {
+            QueueAction.Clear -> {
+                if (args.getString("queue") != catalog.activeId || player.mediaItemCount == 0) return false
+                player.pause()
+                player.clearMediaItems()
+                return true
+            }
+            QueueAction.RemoveSelected -> {
+                if (args.getString("queue") != catalog.activeId) return false
+                val ids = args.getStringArrayList("selected") ?: return false
+                if (ids.isEmpty() || ids.size > 1_000) return false
+                val selected = ids.toSet()
+                val count = player.mediaItemCount
+                val indices = (0 until count).filter { player.getMediaItemAt(it).mediaId in selected }
+                if (indices.size != selected.size) return false
+                if (indices.size == count) player.pause()
+                var end = indices.last() + 1
+                var start = end - 1
+                for (index in indices.asReversed().drop(1)) {
+                    if (index + 1 != start) {
+                        player.removeMediaItems(start, end)
+                        end = index + 1
+                    }
+                    start = index
+                }
+                player.removeMediaItems(start, end)
+                return true
+            }
+            QueueAction.Play, QueueAction.Move, QueueAction.MoveTo, QueueAction.Remove -> {
                 if (args.getString("queue") != catalog.activeId) return false
                 val index = (0 until player.mediaItemCount).firstOrNull {
                     player.getMediaItemAt(it).mediaId == id
@@ -255,6 +282,13 @@ class PlaybackService : MediaSessionService() {
                         val target = index + offset
                         if ((offset != -1 && offset != 1) || target !in 0 until player.mediaItemCount) return false
                         player.moveMediaItem(index, target)
+                    }
+                    QueueAction.MoveTo -> {
+                        val targetId = args.getString("target")
+                        val target = (0 until player.mediaItemCount).firstOrNull {
+                            player.getMediaItemAt(it).mediaId == targetId
+                        } ?: return false
+                        if (target != index) player.moveMediaItem(index, target)
                     }
                     else -> player.removeMediaItem(index)
                 }

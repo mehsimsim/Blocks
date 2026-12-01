@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import kotlinx.coroutines.currentCoroutineContext
@@ -66,7 +67,7 @@ internal data class Song(
 internal class LocalMusic(private val context: Context) {
     private data class Document(val id: String, val name: String, val mime: String, val size: Long, val modified: Long)
 
-    private val extensions = setOf("mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "oga", "amr", "mka")
+    private val extensions = setOf("mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "oga", "amr", "mka", "aif", "aiff")
     private val columns = arrayOf(
         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
         DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -140,6 +141,18 @@ internal class LocalMusic(private val context: Context) {
         } finally {
             runCatching { retriever.release() }
         }
+    }
+
+    fun readSelectedSong(uri: Uri): Song {
+        require(uri.scheme == "content")
+        val resolver = context.contentResolver
+        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }.orEmpty()
+        val mime = resolver.getType(uri).orEmpty()
+        require(mime.startsWith("audio/") || name.substringAfterLast('.', "").lowercase() in extensions) {
+            "Choose a supported audio file."
+        }
+        return readSong(uri, name)
     }
 }
 

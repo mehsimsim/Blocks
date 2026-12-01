@@ -19,17 +19,20 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private val artworkCache = object : LruCache<Pair<String, Int>, Bitmap>(6 * 1024 * 1024) {
-    override fun sizeOf(key: Pair<String, Int>, value: Bitmap) = value.allocationByteCount
+private data class ArtworkKey(val uri: String, val modified: Long, val pixels: Int)
+
+private val artworkCache = object : LruCache<ArtworkKey, Bitmap>(6 * 1024 * 1024) {
+    override fun sizeOf(key: ArtworkKey, value: Bitmap) = value.allocationByteCount
 }
 
 @Composable
 internal fun TrackArtwork(song: Song, modifier: Modifier, maxPixels: Int) {
     val context = LocalContext.current.applicationContext
-    val key = remember(song.uri, maxPixels) { song.uri to maxPixels }
+    val key = remember(song.uri, song.modified, maxPixels) { ArtworkKey(song.uri, song.modified, maxPixels) }
     var artwork by remember(key) { mutableStateOf(artworkCache.get(key)) }
     LaunchedEffect(context, key) {
         if (song.uri.isNotBlank() && artwork == null) artwork = withContext(Dispatchers.IO) {
@@ -51,7 +54,8 @@ internal fun TrackArtwork(song: Song, modifier: Modifier, maxPixels: Int) {
     Box(modifier.clip(MaterialTheme.shapes.large).background(fallback), contentAlignment = Alignment.Center) {
         val cover = artwork
         if (cover == null) {
-            Text("♫", style = MaterialTheme.typography.headlineLarge, color = MaterialTheme.colorScheme.onPrimaryContainer)
+            Text("♫", Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.headlineLarge,
+                color = MaterialTheme.colorScheme.onPrimaryContainer)
         } else {
             val bitmap = remember(cover) { cover.asImageBitmap() }
             Image(bitmap, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)

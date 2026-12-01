@@ -5,15 +5,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BlocksManager(
     packages: List<BlockLibrary.Installed>,
     pending: BlockLibrary.Staged?,
     busy: Boolean,
     choose: () -> Unit,
+    download: (String) -> Unit,
     install: () -> Unit,
     discard: () -> Unit,
     select: (BlockChoice, String) -> Unit,
@@ -25,6 +28,23 @@ internal fun BlocksManager(
 ) {
     var deleting by remember { mutableStateOf<BlockLibrary.Installed?>(null) }
     var restoring by remember { mutableStateOf<BlockLibrary.Installed?>(null) }
+    var enteringLink by rememberSaveable { mutableStateOf(false) }
+    var link by remember { mutableStateOf("") }
+    if (enteringLink) AlertDialog(
+        onDismissRequest = { enteringLink = false; link = "" },
+        title = { Text("Install from link") },
+        text = {
+            OutlinedTextField(link, { link = it.take(4096) }, label = { Text("HTTPS add-on link") }, singleLine = true)
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                download(link)
+                enteringLink = false
+                link = ""
+            }, enabled = !busy && link.isNotBlank()) { Text("Verify add-on") }
+        },
+        dismissButton = { TextButton(onClick = { enteringLink = false; link = "" }) { Text("Cancel") } },
+    )
     deleting?.let { installed ->
         AlertDialog(
             onDismissRequest = { deleting = null },
@@ -85,8 +105,9 @@ internal fun BlocksManager(
     }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = choose, enabled = !busy) { Text("Install file") }
+                TextButton(onClick = { enteringLink = true }, enabled = !busy) { Text("Install from link") }
                 TextButton(onClick = reset, enabled = !busy && packages.isNotEmpty()) {
                     Text("Restore default look")
                 }

@@ -40,7 +40,7 @@ internal data class QueueCatalog(
     }
 }
 
-internal enum class QueueAction { Create, Duplicate, Switch, Rename, Delete, Play, Move, Remove }
+internal enum class QueueAction { Create, Duplicate, Switch, Rename, Delete, Play, Move, MoveTo, Remove, RemoveSelected, Clear }
 
 internal class QueueStore(context: Context) {
     private val prefs = context.getSharedPreferences("music", Context.MODE_PRIVATE)

@@ -1,6 +1,6 @@
 # Authoring Blocks add-ons
 
-Blocks opens local music and downloads with an empty add-on library. Install add-ons through **Home → Add-ons → Install file**. A signed `.block` can contain independent parts. A person can combine one publisher’s Home look with another publisher’s Now Playing look and a third publisher’s theme. The mini-player has its own selection. **Restore default look** reselects the built-in appearance without removing installed packages.
+Blocks opens local music and downloads with an empty add-on library. In **Home → Add-ons**, use **Install file** with a local `.block` or **Install from link** with a direct HTTPS download. A signed `.block` can contain independent parts. A person can combine one publisher’s Home look with another publisher’s Now Playing look and a third publisher’s theme. The mini-player has its own selection. **Restore default look** reselects the built-in appearance without removing installed packages.
 
 | Part | Android source support | Authoring contract |
 | --- | --- | --- |
@@ -138,7 +138,7 @@ The intended host rechecks the returned URL and redirects when opening the file.
 
 ## Publish and update a release
 
-The current distribution path is a signed file. Ship the `.block` and publish its block ID, release version, and signing key fingerprint through a channel your users can authenticate. Retain the key for future updates. If a key is lost or changed, the current manager requires the user to remove the old installation and review the new publisher. A fresh install starts with its look and theme choices disabled. A same-key update preserves selected surfaces it still supplies. **Restore version** reactivates the previous verified copy offline. An update after restoration must exceed the highest installed version.
+Ship the signed `.block` as a file or at a direct HTTPS download URL. A GitHub release asset URL works when it resolves to the signed archive over HTTPS. Blocks accepts up to four HTTPS redirects and 32 MiB of archive data. Both install paths show the publisher fingerprint and requested capabilities for confirmation. Publish the block ID, release version, and signing key fingerprint through a channel your users can authenticate. Retain the key for future updates. If a key is lost or changed, the current manager requires the user to remove the old installation and review the new publisher. A fresh install starts with its look and theme choices disabled. A same-key update preserves selected surfaces it still supplies. **Restore version** reactivates the previous verified copy offline. An update after restoration must exceed the highest installed version.
 
 The target registry system discovers signed downloads from a user-added HTTPS index. An index entry needs the block ID, display name, release version and HTTPS package URL so the core can present a release and fetch it. Index data is discovery metadata. The package signature, pinned key, declared endpoints, and explicit capability approvals govern activation. Automatic updates will be a per-module choice. New origins and capabilities require consent before the host activates the update.
 
