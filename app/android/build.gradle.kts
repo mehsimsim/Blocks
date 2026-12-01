@@ -15,8 +15,8 @@ android {
         applicationId = "app.blocks"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = providers.gradleProperty("blocksVersionCode").map(String::toInt).getOrElse(2)
+        versionName = providers.gradleProperty("blocksVersionName").getOrElse("0.2.0")
     }
 
     buildFeatures { compose = true }

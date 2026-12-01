@@ -1,0 +1,179 @@
+name: Android release
+run-name: Android release v${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: App version, such as 0.3.0 or 0.3.0-rc.1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: 1.91.1
+    outputs:
+      version: ${{ steps.version.outputs.name }}
+      version_code: ${{ steps.version.outputs.code }}
+      artifact_name: ${{ steps.version.outputs.artifact }}
+    steps:
+      - name: Validate app version
+        id: version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          number='(0|[1-9][0-9]*)'
+          pattern="^${number}\.${number}\.${number}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
+          if [[ ${#VERSION} -gt 80 || ! "$VERSION" =~ $pattern ]]; then
+            printf '%s\n' "::error::Enter a version such as 0.3.0 or 0.3.0-rc.1."
+            exit 1
+          fi
+          printf 'name=%s\ncode=%s\nartifact=unsigned-apk-%s\n' \
+            "$VERSION" "$((1000 + GITHUB_RUN_NUMBER))" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install Android and Rust tools
+        run: |
+          set -euo pipefail
+          sdkmanager --licenses < <(yes) > /dev/null
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Build release APK
+        env:
+          VERSION: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: |
+          ./gradlew --no-daemon :app:android:assembleRelease \
+            "-PblocksVersionName=$VERSION" "-PblocksVersionCode=$VERSION_CODE"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.version.outputs.artifact }}
+          path: app/android/build/outputs/apk/release/android-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      VERSION_CODE: ${{ needs.build.outputs.version_code }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/blocks-apk
+
+      - name: Install APK signing tools
+        run: sdkmanager --install "build-tools;35.0.0"
+
+      - name: Sign and verify APK
+        id: sign
+        env:
+          BLOCKS_ANDROID_KEYSTORE_BASE64: ${{ secrets.BLOCKS_ANDROID_KEYSTORE_BASE64 }}
+          BLOCKS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.BLOCKS_ANDROID_KEYSTORE_PASSWORD }}
+          BLOCKS_ANDROID_KEY_ALIAS: ${{ secrets.BLOCKS_ANDROID_KEY_ALIAS }}
+          BLOCKS_ANDROID_KEY_PASSWORD: ${{ secrets.BLOCKS_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/blocks-signing.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          keystore="$work/signing.keystore"
+          mode=release
+
+          if [[ -n "$BLOCKS_ANDROID_KEYSTORE_BASE64" && -n "$BLOCKS_ANDROID_KEYSTORE_PASSWORD" &&
+                -n "$BLOCKS_ANDROID_KEY_ALIAS" && -n "$BLOCKS_ANDROID_KEY_PASSWORD" ]]; then
+            printf '%s' "$BLOCKS_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          elif [[ -z "$BLOCKS_ANDROID_KEYSTORE_BASE64" && -z "$BLOCKS_ANDROID_KEYSTORE_PASSWORD" &&
+                  -z "$BLOCKS_ANDROID_KEY_ALIAS" && -z "$BLOCKS_ANDROID_KEY_PASSWORD" ]]; then
+            mode=preview
+            BLOCKS_ANDROID_KEYSTORE_PASSWORD=$(openssl rand -hex 24)
+            printf '::add-mask::%s\n' "$BLOCKS_ANDROID_KEYSTORE_PASSWORD"
+            BLOCKS_ANDROID_KEY_PASSWORD="$BLOCKS_ANDROID_KEYSTORE_PASSWORD"
+            BLOCKS_ANDROID_KEY_ALIAS=blocks-preview
+            export BLOCKS_ANDROID_KEYSTORE_PASSWORD BLOCKS_ANDROID_KEY_PASSWORD
+            keytool -genkeypair -noprompt -storetype PKCS12 \
+              -keystore "$keystore" -storepass:env BLOCKS_ANDROID_KEYSTORE_PASSWORD \
+              -alias "$BLOCKS_ANDROID_KEY_ALIAS" -keypass:env BLOCKS_ANDROID_KEY_PASSWORD \
+              -dname "CN=Blocks Preview" -keyalg RSA -keysize 2048 -validity 3650
+          else
+            printf '%s\n' "::error::Configure all four BLOCKS_ANDROID signing secrets or leave them all unset for previews."
+            exit 1
+          fi
+
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          output="$RUNNER_TEMP/blocks-release"
+          mkdir -p "$output"
+          name="Blocks-v$VERSION.apk"
+          "$tools/zipalign" -P 16 -f 4 \
+            "$RUNNER_TEMP/blocks-apk/android-release-unsigned.apk" "$work/aligned.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$BLOCKS_ANDROID_KEY_ALIAS" \
+            --ks-pass env:BLOCKS_ANDROID_KEYSTORE_PASSWORD --key-pass env:BLOCKS_ANDROID_KEY_PASSWORD \
+            --out "$output/$name" "$work/aligned.apk"
+          "$tools/apksigner" verify "$output/$name"
+
+          badging=$("$tools/aapt" dump badging "$output/$name")
+          if [[ "$badging" != *"package: name='app.blocks'"* ||
+                "$badging" != *"versionCode='$VERSION_CODE'"* ||
+                "$badging" != *"versionName='$VERSION'"* ]]; then
+            printf '%s\n' "::error::The signed APK has an unexpected package name or version."
+            exit 1
+          fi
+          (cd "$output" && sha256sum "$name" > SHA256SUMS)
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_MODE: ${{ steps.sign.outputs.mode }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          ref="refs/tags/$tag"
+          refs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" \
+            --jq '.[] | [.ref, .object.sha] | @tsv')
+          existing=$(awk -F '\t' -v ref="$ref" '$1 == ref {print $2}' <<< "$refs")
+          if [[ -z "$existing" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="$ref" -f sha="$GITHUB_SHA" > /dev/null
+          elif [[ "$existing" != "$GITHUB_SHA" ]]; then
+            printf '::error::Tag %s already points to a different commit. Use a new version.\n' "$tag"
+            exit 1
+          fi
+
+          flags=()
+          if [[ "$SIGNING_MODE" == preview ]]; then
+            flags+=(--prerelease --notes "This preview has a signing key unique to this run. Install it fresh when upgrading from a build signed with a different key.")
+          elif [[ "$VERSION" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$tag" \
+            "$RUNNER_TEMP/blocks-release/Blocks-$tag.apk" "$RUNNER_TEMP/blocks-release/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Blocks $tag" --generate-notes "${flags[@]}"

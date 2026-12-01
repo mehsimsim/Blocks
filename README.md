@@ -16,6 +16,19 @@ Install `app/android/build/outputs/apk/debug/android-debug.apk` on Android 8.0 o
 
 **Downloads → Add download** accepts direct HTTPS audio links with a supported filename extension. Android manages background transfer and stores completed tracks in the app's music directory. Open a completed track from Downloads to play it offline or save a copy to another folder.
 
+## Build a GitHub release
+
+Open **Actions → Android release → Run workflow** in GitHub and enter a version such as `0.3.0`. The workflow assigns an Android version code, builds and verifies a signed APK, and attaches it and `SHA256SUMS` to the matching GitHub release. The release tag points to the selected workflow commit.
+
+For releases that can update an existing installation, configure these repository secrets under **Settings → Secrets and variables → Actions**:
+
+- `BLOCKS_ANDROID_KEYSTORE_BASE64` for the Base64-encoded release keystore.
+- `BLOCKS_ANDROID_KEYSTORE_PASSWORD` for its password.
+- `BLOCKS_ANDROID_KEY_ALIAS` for the signing key alias.
+- `BLOCKS_ANDROID_KEY_PASSWORD` for the signing key password.
+
+Keep using the same signing key across releases. With all four secrets unset, the workflow publishes an installable prerelease signed with a key unique to that run. A build signed with a different key requires a fresh install. Versions with a suffix such as `-rc.1` publish as prereleases.
+
 ## Add-ons
 
 Open **Home → Add-ons** to install a signed package, choose an independent Home, player, mini-player, or theme, and restore the default appearance. Verified updates retain one prior release for offline recovery. The guide includes a package you can create with the SDK packer and describes future source, metadata, and download endpoints. [Module author guide](docs/module-author-guide.md)
