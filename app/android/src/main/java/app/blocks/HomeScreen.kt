@@ -67,7 +67,7 @@ internal fun HomeScreen(
                         TextButton(onClick = openLibrary) { Text("See all") }
                     }
                 }
-                itemsIndexed(selection, key = { _, song -> song.uri }, contentType = { _, _ -> "song" }) { index, song ->
+                itemsIndexed(selection, key = { _, song -> song.key }, contentType = { _, _ -> "song" }) { index, song ->
                     if (artworkGrid) {
                         Card(onClick = { play(tracks, index) }, enabled = connected, shape = MaterialTheme.shapes.large) {
                             TrackArtwork(song, Modifier.fillMaxWidth().aspectRatio(1f), 420)

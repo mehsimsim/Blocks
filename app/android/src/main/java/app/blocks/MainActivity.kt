@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import java.io.File
+import java.util.concurrent.TimeUnit
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -40,10 +41,13 @@ class MainActivity : ComponentActivity() {
     private var controller by mutableStateOf<MediaController?>(null)
     private var extras by mutableStateOf(Bundle.EMPTY)
     private var connectionError by mutableStateOf(false)
+    private var incomingFile by mutableStateOf<Uri?>(null)
 
     @androidx.annotation.OptIn(UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        incomingFile = if (savedInstanceState == null) audioFile(intent)
+            else savedInstanceState.getString("incoming-audio")?.let(Uri::parse)
         enableEdgeToEdge()
         val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
         val connection = MediaController.Builder(this, token).setListener(object : MediaController.Listener {
@@ -69,14 +73,36 @@ class MainActivity : ComponentActivity() {
             }
         })
         setContent {
-            BlocksScreen(controller, connectionError, extras)
+            BlocksScreen(controller, connectionError, extras, incomingFile) { incomingFile = null }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        incomingFile = audioFile(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        incomingFile?.let { outState.putString("incoming-audio", it.toString()) }
+    }
+
+    private fun audioFile(intent: Intent?): Uri? = intent?.data?.takeIf {
+        intent.action == Intent.ACTION_VIEW && it.scheme == "content" &&
+            intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun BlocksScreen(player: MediaController?, connectionError: Boolean, extras: Bundle) {
+private fun BlocksScreen(
+    player: MediaController?,
+    connectionError: Boolean,
+    extras: Bundle,
+    incomingFile: Uri?,
+    consumeIncomingFile: () -> Unit,
+) {
     val catalog = remember(extras) { QueueCatalog.from(extras) }
     val activity = LocalContext.current
     val context = activity.applicationContext
@@ -182,7 +208,7 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
     val readPosition = remember(player) { { position } }
     var duration by remember(player) { mutableLongStateOf(0) }
     val current = queue.entries.getOrNull(queue.index)?.song
-    val songs = remember(libraries) { libraries.values.flatten().distinctBy(Song::uri) }
+    val songs = remember(libraries) { libraries.values.flatten().distinctBy(Song::key) }
     val historyRevision = extras.getInt("blocks.history.revision")
     var collection by remember { mutableStateOf(CollectionStore.Snapshot()) }
     var collectionRevision by remember { mutableIntStateOf(0) }
@@ -204,8 +230,8 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
         }
     }
     fun setFavorite(song: Song) {
-        val value = song.uri !in collection.favorites
-        updateCollection("Couldn’t update favorites.") { it.setFavorite(song.uri, value) }
+        val value = song.key !in collection.favorites
+        updateCollection("Couldn’t update favorites.") { it.setFavorite(song.key, value) }
     }
     fun savePlaylist(name: String) {
         val tracks = queue.entries.map(QueueEntry::song)
@@ -236,8 +262,19 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
         }
     }
     LaunchedEffect(store) {
-        libraries = withContext(Dispatchers.IO) { store.libraries() }
+        libraries = withContext(Dispatchers.IO) {
+            runCatching { TransferStore(context).recover() }
+            store.libraries()
+        }
         libraryLoaded = true
+    }
+
+    suspend fun queueBackupRequest(args: Bundle): SessionResult? {
+        val request = player?.sendCustomCommand(queueBackupCommand, args) ?: return null
+        return withContext(Dispatchers.IO) {
+            runCatching { request.get(5, TimeUnit.SECONDS) }.getOrNull()
+                ?.takeIf { it.resultCode == SessionResult.RESULT_SUCCESS }
+        }
     }
 
     fun runBackup(errorMessage: String, operation: suspend () -> Unit) {
@@ -260,12 +297,13 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
         if (uri != null) runBackup("Couldn’t save your backup.") {
             val folders = libraries
             val motion = reduceMotion
+            queueBackupRequest(Bundle().apply { putBoolean("checkpoint", true) })
             withContext(Dispatchers.IO) {
                 val installed = blocks.list().mapNotNull { entry ->
                     entry.block?.let { SavedModule(it.id, it.fingerprint, it.version, entry.selected) }
                 }
                 val backup = LibraryBackup(folders, CollectionStore(context).use { it.backup() }, motion,
-                    installed, blocks.lyricsOrder())
+                    installed, blocks.lyricsOrder(), QueueStore(context).backup())
                 check(uri.scheme == "content")
                 checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use(backup::write)
             }
@@ -284,7 +322,7 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
         restorePending = null
         runBackup("Couldn’t finish restoring the backup. You can retry safely.") {
             val live = libraries
-            val (updated, skippedFolders) = withContext(Dispatchers.IO) {
+            val (updated, skippedFolders, restoredQueues) = withContext(Dispatchers.IO) {
                 val granted = LibraryBackup.grantedRoots(context.contentResolver)
                 val combined = live.toMutableMap()
                 var skipped = 0
@@ -305,11 +343,21 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
                 val playable = backup.matchTracks(combined.filterKeys(granted::contains).values.asSequence().flatten())
                 CollectionStore(context).use { it.restore(backup.collection, playable) }
                 store.saveLibraries(combined)
-                combined to skipped
+                Triple(combined, skipped, QueueStore(context).prepare(backup.queues, playable))
             }
             libraries = updated
             collectionRevision += 1
             setReduceMotion(backup.reduceMotion)
+            var skippedQueues = backup.queues.size - restoredQueues.size
+            if (restoredQueues.isNotEmpty()) {
+                val token = QueueRestoreRequests.stage(restoredQueues)
+                try {
+                    val result = queueBackupRequest(Bundle().apply { putString("restore", token) })
+                    skippedQueues += result?.extras?.getInt("skipped") ?: restoredQueues.size
+                } finally {
+                    QueueRestoreRequests.take(token)
+                }
+            }
             val (skippedModules, installed) = withContext(Dispatchers.IO) {
                 blocks.restoreAppearance(backup.modules, backup.lyricsOrder) to blocks.list()
             }
@@ -317,6 +365,7 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
             val details = listOfNotNull(
                 if (skippedFolders > 0) "$skippedFolders music folder(s) need access." else null,
                 if (skippedModules > 0) "$skippedModules add-on(s) didn’t match installed copies." else null,
+                if (skippedQueues > 0) "$skippedQueues queue(s) couldn’t be restored." else null,
             )
             scope.launch { messages.showSnackbar((listOf("Backup restored.") + details).joinToString(" ")) }
         }
@@ -441,6 +490,13 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
     }
 
     var pendingFile by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(incomingFile) {
+        if (incomingFile != null) {
+            runCatching { context.contentResolver.takePersistableUriPermission(incomingFile, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            pendingFile = incomingFile.toString()
+            consumeIncomingFile()
+        }
+    }
     val openFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try {
@@ -535,7 +591,7 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
             AlertDialog(
                 onDismissRequest = { restorePending = null },
                 title = { Text("Restore backup?") },
-                text = { Text("Merge playlists, favorites, and listening history for accessible music. Appearance changes apply to compatible installed add-ons.") },
+                text = { Text("Merge queues, playlists, favorites, and listening history for accessible music. Appearance changes apply to compatible installed add-ons.") },
                 confirmButton = { TextButton(onClick = { restoreBackup(candidate) }) { Text("Restore") } },
                 dismissButton = { TextButton(onClick = { restorePending = null }) { Text("Cancel") } },
             )
@@ -641,13 +697,13 @@ private fun BlocksScreen(player: MediaController?, connectionError: Boolean, ext
                     } else {
                         PlayerScreen(
                             current, player, isPlaying, readPosition, duration, queue.shuffle, queue.repeat, ::playPause,
-                            playerLook, extras, current.uri in collection.favorites, { setFavorite(current) },
+                            playerLook, extras, current.key in collection.favorites, { setFavorite(current) },
                             share = { shareTrack(current) }.takeIf { Uri.parse(current.uri).scheme == "content" },
                             lookupLyrics = blocks::findModuleLyrics, reduceMotion = reduceMotion,
                         )
                     }
                     Section.Queue -> QueueScreen(
-                        queue, catalog, player != null,
+                        queue, catalog, player != null, extras.getBoolean("blocks.queue.undo"),
                         edit = { action, id, name, offset, selected -> editQueue(action, id, name, offset, selected) },
                         moveTo = { id, target -> editQueue(QueueAction.MoveTo, id, "", 0, target = target) },
                         savePlaylist = ::savePlaylist,

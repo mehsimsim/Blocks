@@ -24,15 +24,16 @@ internal data class LibraryBackup(
     val reduceMotion: Boolean,
     val modules: List<SavedModule>,
     val lyricsOrder: List<BlockLibrary.LyricsSource>,
+    val queues: List<SavedQueue> = emptyList(),
 ) {
     fun matchTracks(available: Sequence<Song>): Map<String, Song> {
-        val direct = available.associateBy(Song::uri).toMutableMap()
+        val direct = available.associateBy(Song::key).toMutableMap()
         val candidates = direct.values.mapNotNull { song -> portableKey(song)?.let { it to song } }
             .groupBy({ it.first }, { it.second })
         for (archived in library.values.asSequence().flatten()) {
-            if (archived.uri in direct) continue
+            if (archived.key in direct) continue
             val match = portableKey(archived)?.let(candidates::get)?.singleOrNull() ?: continue
-            direct[archived.uri] = match
+            direct[archived.key] = match
         }
         return direct
     }
@@ -50,6 +51,12 @@ internal data class LibraryBackup(
             JSONObject().put("id", it.id).put("fingerprint", it.fingerprint).put("version", it.version)
                 .put("choices", JSONArray(it.choices.map(BlockChoice::key)))
         }
+        require(queues.sumOf { it.tracks.size.toLong() } <= maxQueueEntries) { "The backup contains more than 50,000 queue entries." }
+        val savedQueues = queues.map { queue ->
+            JSONObject().put("name", queue.name).put("tracks", JSONArray(queue.tracks)).put("index", queue.index)
+                .put("position", queue.position).put("shuffle", queue.shuffle).put("repeat", queue.repeat)
+                .put("order", JSONArray(queue.order))
+        }
         val payload = JSONObject()
             .put("format", "blocks-library")
             .put("version", 1)
@@ -60,6 +67,7 @@ internal data class LibraryBackup(
             .put("history", JSONArray(history))
             .put("addOns", JSONArray(addons))
             .put("lyricsOrder", JSONArray(lyricsOrder.map { JSONArray().put(it.id).put(it.endpoint) }))
+            .put("queues", JSONArray(savedQueues))
             .toString().toByteArray(Charsets.UTF_8)
         require(payload.size <= maxBytes) { "This backup exceeds 32 MiB." }
         output.write(payload)
@@ -67,16 +75,17 @@ internal data class LibraryBackup(
 
     companion object {
         private const val maxBytes = 32 * 1024 * 1024
+        private const val maxQueueEntries = 50_000L
 
         private data class TrackKey(
-            val folder: String, val file: String, val size: Long, val duration: Long, val title: String, val artist: String,
+            val folder: String, val file: String, val size: Long, val duration: Long, val title: String, val artist: String, val startUs: Long?,
         )
 
         private fun portableKey(song: Song): TrackKey? {
             if (song.size <= 0 || song.durationMs <= 0) return null
             val id = runCatching { DocumentsContract.getDocumentId(Uri.parse(song.uri)) }.getOrNull() ?: return null
             val file = id.substringAfterLast('/').substringAfterLast(':')
-            return TrackKey(song.folder, file, song.size, song.durationMs, song.title, song.artist)
+            return TrackKey(song.folder, file, song.size, song.durationMs, song.title, song.artist, song.clip?.startUs)
         }
 
         fun grantedRoots(resolver: ContentResolver): Set<String> =
@@ -128,8 +137,24 @@ internal data class LibraryBackup(
                 val item = rank.getJSONArray(index)
                 BlockLibrary.LyricsSource(item.getString(0), item.getString(1))
             }
+            val savedQueues = json.optJSONArray("queues") ?: JSONArray()
+            require(savedQueues.length() <= 100)
+            var remaining = maxQueueEntries
+            val queues = List(savedQueues.length()) { index ->
+                val value = savedQueues.getJSONObject(index)
+                val tracks = value.getJSONArray("tracks")
+                remaining -= tracks.length().toLong()
+                require(remaining >= 0)
+                val name = value.getString("name").trim()
+                require(name.isNotBlank() && name.length <= 60)
+                val shuffleOrder = value.getJSONArray("order")
+                require(shuffleOrder.length() <= tracks.length())
+                SavedQueue(name, tracks.strings(), value.getInt("index"), value.getLong("position"),
+                    value.getBoolean("shuffle"), value.getInt("repeat"),
+                    List(shuffleOrder.length()) { shuffleOrder.getInt(it) })
+            }
             return LibraryBackup(roots, CollectionStore.Backup(playlists, json.getJSONArray("favorites").strings().toSet(), history),
-                json.getBoolean("reduceMotion"), modules, order)
+                json.getBoolean("reduceMotion"), modules, order, queues)
         }
 
         private fun JSONArray.strings() = List(length()) { get(it) as String }

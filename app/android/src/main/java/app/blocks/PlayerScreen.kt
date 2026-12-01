@@ -15,6 +15,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
@@ -28,11 +30,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.log2
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @OptIn(ExperimentalLayoutApi::class)
@@ -59,14 +65,15 @@ internal fun PlayerScreen(
     var showingLyrics by rememberSaveable { mutableStateOf(false) }
     var playbackSettings by rememberSaveable { mutableStateOf(false) }
     if (playbackSettings && player != null) PlaybackOptions(player, extras) { playbackSettings = false }
-    var lyrics by remember(song.uri) { mutableStateOf<LocalLyrics?>(null) }
-    var lyricsPublisher by remember(song.uri) { mutableStateOf<String?>(null) }
-    var lyricsLoaded by remember(song.uri) { mutableStateOf(false) }
-    LaunchedEffect(showingLyrics, song.uri) {
+    var lyrics by remember(song.key) { mutableStateOf<LocalLyrics?>(null) }
+    var lyricsPublisher by remember(song.key) { mutableStateOf<String?>(null) }
+    var lyricsLoaded by remember(song.key) { mutableStateOf(false) }
+    LaunchedEffect(showingLyrics, song.key) {
         if (showingLyrics && !lyricsLoaded) {
             val result = withContext(Dispatchers.IO) {
                 val local = runCatching { findLocalLyrics(context.contentResolver, Uri.parse(song.uri)) }.getOrNull()
-                if (local != null) local to null else lookupLyrics(song)?.let { it.lyrics to it.publisher }
+                val relevant = if (song.clip == null) local else local?.forClip(song.clip)
+                if (relevant != null) relevant to null else lookupLyrics(song)?.let { it.lyrics to it.publisher }
             }
             lyrics = result?.first
             lyricsPublisher = result?.second
@@ -74,8 +81,8 @@ internal fun PlayerScreen(
         }
     }
     if (showingLyrics) LyricsDialog(lyrics, lyricsPublisher, lyricsLoaded, position, { player?.seekTo(it) }) { showingLyrics = false }
-    var format by remember(song.uri) { mutableStateOf<String?>(null) }
-    var seeking by remember(song.uri) { mutableStateOf<Float?>(null) }
+    var format by remember(song.key) { mutableStateOf<String?>(null) }
+    var seeking by remember(song.key) { mutableStateOf<Float?>(null) }
     LaunchedEffect(inspecting, song.uri) {
         if (inspecting) format = withContext(Dispatchers.IO) {
             val uri = Uri.parse(song.uri)
@@ -112,7 +119,10 @@ internal fun PlayerScreen(
         text = {
             val decoder = extras.getString("blocks.audio.decoder")
             val route = extras.getString("blocks.audio.route")
+            val routeKind = extras.getString("blocks.audio.route-kind")
             val rate = extras.getInt("blocks.audio.output-rate").takeIf { it > 0 }
+            val usbMixers = if (rate != null) extras.getStringArrayList("blocks.audio.usb-mixers") else null
+            val channels = extras.getInt("blocks.audio.output-channels").takeIf { it > 0 }
             val encoding = when (extras.getInt("blocks.audio.output-encoding")) {
                 C.ENCODING_PCM_16BIT -> "16-bit PCM"
                 C.ENCODING_PCM_24BIT -> "24-bit PCM"
@@ -120,17 +130,22 @@ internal fun PlayerScreen(
                 C.ENCODING_PCM_FLOAT -> "float PCM"
                 else -> null
             }
-            val track = listOfNotNull(rate?.let { "$it Hz" }, encoding,
+            val track = listOfNotNull(rate?.let { "$it Hz" }, encoding, channels?.let { "$it ch" },
                 "Offload".takeIf { extras.getBoolean("blocks.audio.output-offload") }).joinToString(" · ")
             Text(listOfNotNull(
                 format ?: "Reading file format…",
                 decoder?.let { "Decoder · $it" },
                 track.takeIf(String::isNotEmpty)?.let { "Android AudioTrack · $it" },
-                route?.takeIf { rate != null }?.let { "Active device · $it" },
+                route?.takeIf { rate != null }?.let { "Active device · ${routeKind.orEmpty()} · $it" },
+                usbMixers?.takeIf(List<String>::isNotEmpty)?.joinToString("\n",
+                    prefix = "USB mixer formats reported as bit-perfect\n"),
+                "Android reports no bit-perfect mixer format for this USB device.".takeIf { usbMixers?.isEmpty() == true },
                 "Android equalizer · on".takeIf { extras.getBoolean("blocks.effects.active") },
+                extras.getFloat("blocks.audio.applied-gain-db", Float.NaN).takeIf(Float::isFinite)
+                    ?.let { "ReplayGain · %.1f dB".format(it) },
                 "App effects bypassed".takeIf { extras.getBoolean("blocks.effects.bypass") },
                 "Output goes through Android. Hardware sample rate and bit-perfect playback are unverified.",
-            ).joinToString("\n\n"))
+            ).joinToString("\n\n"), modifier = Modifier.verticalScroll(rememberScrollState()))
         },
         confirmButton = { TextButton(onClick = { inspecting = false }) { Text("Done") } },
     )
@@ -258,10 +273,20 @@ private fun PlaybackArtwork(song: Song, motion: Boolean, maxWidth: androidx.comp
 @Composable
 private fun PlaybackOptions(player: MediaController, extras: Bundle, close: () -> Unit) {
     var rate by remember(player) { mutableFloatStateOf(player.playbackParameters.speed) }
+    var pitch by remember(player) {
+        mutableIntStateOf((12 * log2(player.playbackParameters.pitch)).roundToInt().coerceIn(-6, 6))
+    }
     val bypass = extras.getBoolean("blocks.effects.bypass")
     val presets = extras.getStringArrayList("blocks.effects.presets").orEmpty()
+    val gainMode = extras.getString("blocks.effects.replay-gain")
     val preset = extras.getInt("blocks.effects.preset", -1)
     var choosingPreset by remember { mutableStateOf(false) }
+    val tuningEnabled = !bypass && player.isCommandAvailable(Player.COMMAND_SET_SPEED_AND_PITCH)
+    fun tune(speed: Float = rate, semitones: Int = pitch) {
+        player.playbackParameters = PlaybackParameters(speed, 2f.pow(semitones / 12f))
+        rate = speed
+        pitch = semitones
+    }
     fun effect(change: Bundle.() -> Unit) {
         player.sendCustomCommand(effectCommand, Bundle().apply(change))
     }
@@ -282,17 +307,40 @@ private fun PlaybackOptions(player: MediaController, extras: Bundle, close: () -
                 item {
                     Text("Speed")
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for (speed in listOf(0.75f, 1f, 1.25f, 1.5f)) {
-                            FilterChip(rate == speed, onClick = { player.setPlaybackSpeed(speed); rate = speed },
+                        for (speed in listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)) {
+                            FilterChip(rate == speed, onClick = { tune(speed = speed) },
                                 label = { Text("${speed}×") },
-                                enabled = !bypass && player.isCommandAvailable(Player.COMMAND_SET_SPEED_AND_PITCH))
+                                enabled = tuningEnabled)
+                        }
+                    }
+                    Text("Pitch · $pitch semitones")
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = { tune(semitones = pitch - 1) }, enabled = tuningEnabled && pitch > -6) {
+                            Text("Lower")
+                        }
+                        TextButton(onClick = { tune(semitones = pitch + 1) }, enabled = tuningEnabled && pitch < 6) {
+                            Text("Raise")
+                        }
+                        TextButton(onClick = { tune(semitones = 0) }, enabled = tuningEnabled && pitch != 0) {
+                            Text("Reset pitch")
                         }
                     }
                     Spacer(Modifier.height(12.dp))
                     FilterChip(bypass, onClick = {
                         effect { putBoolean("bypass", !bypass) }
-                        if (!bypass) rate = 1f
+                        if (!bypass) {
+                            rate = 1f
+                            pitch = 0
+                        }
                     }, label = { Text("Bypass app effects") })
+                    Text("ReplayGain")
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for (mode in GainMode.entries) {
+                            FilterChip((gainMode ?: GainMode.Off.name) == mode.name,
+                                onClick = { effect { putString("gain", mode.name) } },
+                                label = { Text(mode.label) }, enabled = !bypass)
+                        }
+                    }
                     if (presets.isNotEmpty()) {
                         Box {
                             TextButton(onClick = { choosingPreset = true }, enabled = !bypass) {

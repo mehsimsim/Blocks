@@ -2,6 +2,8 @@ package app.blocks
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -25,15 +27,18 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.pow
 
 internal val addTrackCommand = SessionCommand("app.blocks.ADD_TRACK", Bundle.EMPTY)
 internal val effectCommand = SessionCommand("app.blocks.EFFECTS", Bundle.EMPTY)
 internal val timerCommand = SessionCommand("app.blocks.TIMER", Bundle.EMPTY)
 internal val queueCommand = SessionCommand("app.blocks.QUEUE", Bundle.EMPTY)
+internal val queueBackupCommand = SessionCommand("app.blocks.QUEUE_BACKUP", Bundle.EMPTY)
 
 internal fun Player.queueEntries() = List(mediaItemCount) {
     val item = getMediaItemAt(it)
@@ -71,16 +76,24 @@ class PlaybackService : MediaSessionService() {
     private lateinit var store: QueueStore
     private lateinit var catalog: QueueCatalog
     private var decoderName: String? = null
-    private var routeName: String? = null
+    private var route: AudioDeviceInfo? = null
+    private var mixerFormats: List<String>? = null
+    private var mixerScan: Job? = null
     private var output: AudioSink.AudioTrackConfig? = null
     private lateinit var renderers: BlocksRenderers
     private lateinit var effects: PlaybackEffects
+    private val gainCache = android.util.LruCache<Pair<String, Long>, Gains>(64)
+    private data class Gains(val track: Float?, val album: Float?)
+    private var gainScan: Job? = null
+    private var gainSource: Pair<String, Long>? = null
+    private var activeGain: Float? = null
     private var session: MediaSession? = null
     private val handler = Handler(Looper.getMainLooper())
     private var timerDeadline = 0L
     private var remainingTracks = 0
     private val stopOnTimer = Runnable { stopForTimer() }
     private var lastSnapshot: QueueSnapshot? = null
+    private var undoRemoval: QueueRemoval? = null
     private val historyJobs = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private var historyRevision = 0
     private var listeningItem: MediaItem? = null
@@ -99,7 +112,7 @@ class PlaybackService : MediaSessionService() {
                 ).build()
             }
             val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
-                .add(addTrackCommand).add(queueCommand).add(timerCommand).add(effectCommand).build()
+                .add(addTrackCommand).add(queueCommand).add(queueBackupCommand).add(timerCommand).add(effectCommand).build()
             return allowed.setAvailableSessionCommands(commands).build()
         }
 
@@ -160,11 +173,16 @@ class PlaybackService : MediaSessionService() {
                 val changed = when {
                     args.containsKey("preset") -> effects.choose(args.getInt("preset"))
                     args.containsKey("bypass") -> effects.bypass(args.getBoolean("bypass")).also {
-                        if (it && effects.bypass) player.setPlaybackSpeed(1f)
+                        if (it && effects.bypass) player.playbackParameters = androidx.media3.common.PlaybackParameters.DEFAULT
                     }
+                    args.containsKey("gain") -> GainMode.entries.firstOrNull { it.name == args.getString("gain") }
+                        ?.let { effects.selectGain(it); true } ?: false
                     else -> false
                 }
-                if (changed) publishExtras()
+                if (changed) {
+                    updateGain(force = true)
+                    publishExtras()
+                }
                 return Futures.immediateFuture(SessionResult(if (changed) SessionResult.RESULT_SUCCESS else SessionError.ERROR_BAD_VALUE))
             }
             if (controller.uid == applicationInfo.uid && command == timerCommand) {
@@ -185,6 +203,17 @@ class PlaybackService : MediaSessionService() {
                 val result = if (changeQueue(args)) SessionResult.RESULT_SUCCESS else SessionError.ERROR_BAD_VALUE
                 return Futures.immediateFuture(SessionResult(result))
             }
+            if (controller.uid == applicationInfo.uid && command == queueBackupCommand) {
+                if (args.getBoolean("checkpoint")) {
+                    persist(timelineChanged = true)
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+                val imported = args.getString("restore")?.let(QueueRestoreRequests::take)
+                    ?: return Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
+                val skipped = importQueues(imported)
+                return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS,
+                    Bundle().apply { putInt("skipped", skipped) }))
+            }
             if (command != addTrackCommand || controller.uid != applicationInfo.uid) {
                 return super.onCustomCommand(session, controller, command, args)
             }
@@ -195,6 +224,35 @@ class PlaybackService : MediaSessionService() {
             insert(song, args.getBoolean("next"))
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
         }
+    }
+
+    private fun importQueues(queues: List<PreparedQueue>): Int {
+        val ids = catalog.queues.mapTo(hashSetOf(), NamedQueue::id)
+        val names = catalog.queues.mapTo(hashSetOf()) { it.name.lowercase() }
+        val added = mutableListOf<PreparedQueue>()
+        var skipped = 0
+        for (entry in queues) {
+            if (!ids.add(entry.queue.id)) continue
+            if (catalog.queues.size + added.size >= 100) {
+                skipped++
+                continue
+            }
+            var name = entry.queue.name
+            var version = 2
+            while (!names.add(name.lowercase())) {
+                val suffix = " ($version)"
+                name = entry.queue.name.take(60 - suffix.length) + suffix
+                version++
+            }
+            added += entry.copy(queue = entry.queue.copy(name = name))
+        }
+        if (added.isNotEmpty()) {
+            val next = catalog.copy(queues = catalog.queues + added.map(PreparedQueue::queue))
+            store.saveImported(next, added)
+            catalog = next
+            publishExtras()
+        }
+        return skipped
     }
 
     private fun changeQueue(args: Bundle): Boolean {
@@ -241,8 +299,11 @@ class PlaybackService : MediaSessionService() {
             }
             QueueAction.Clear -> {
                 if (args.getString("queue") != catalog.activeId || player.mediaItemCount == 0) return false
+                val removal = removal(player.queueEntries().map(QueueEntry::id).toSet())
                 player.pause()
                 player.clearMediaItems()
+                undoRemoval = removal
+                publishExtras()
                 return true
             }
             QueueAction.RemoveSelected -> {
@@ -253,6 +314,7 @@ class PlaybackService : MediaSessionService() {
                 val count = player.mediaItemCount
                 val indices = (0 until count).filter { player.getMediaItemAt(it).mediaId in selected }
                 if (indices.size != selected.size) return false
+                val removal = removal(selected)
                 if (indices.size == count) player.pause()
                 var end = indices.last() + 1
                 var start = end - 1
@@ -264,6 +326,25 @@ class PlaybackService : MediaSessionService() {
                     start = index
                 }
                 player.removeMediaItems(start, end)
+                undoRemoval = removal
+                publishExtras()
+                return true
+            }
+            QueueAction.UndoRemoval -> {
+                if (args.getString("queue") != catalog.activeId) return false
+                val undo = undoRemoval ?: return false
+                val remaining = List(player.mediaItemCount) { player.getMediaItemAt(it).mediaId }
+                if (undo.queueId != catalog.activeId || remaining != undo.remaining) return false
+                undoRemoval = null
+                if (remaining.isEmpty()) {
+                    restore(undo.before.copy(shuffle = player.shuffleModeEnabled, repeat = player.repeatMode))
+                } else {
+                    for ((index, entries) in undo.insertions()) {
+                        player.addMediaItems(index, entries.map { it.song.mediaItem(it.id) })
+                    }
+                    restoreShuffleOrder(undo.before)
+                }
+                publishExtras()
                 return true
             }
             QueueAction.Play, QueueAction.Move, QueueAction.MoveTo, QueueAction.Remove -> {
@@ -290,7 +371,14 @@ class PlaybackService : MediaSessionService() {
                         } ?: return false
                         if (target != index) player.moveMediaItem(index, target)
                     }
-                    else -> player.removeMediaItem(index)
+                    QueueAction.Remove -> {
+                        val removal = removal(setOf(id))
+                        if (player.mediaItemCount == 1) player.pause()
+                        player.removeMediaItem(index)
+                        undoRemoval = removal
+                        publishExtras()
+                    }
+                    else -> return false
                 }
                 return true
             }
@@ -301,6 +389,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun switchQueue(id: String) {
         if (catalog.activeId == id) return
+        undoRemoval = null
         trackListen()
         player.removeListener(listener)
         persist(timelineChanged = true)
@@ -312,10 +401,15 @@ class PlaybackService : MediaSessionService() {
         lastSnapshot = saved
         resetListen()
         player.addListener(listener)
+        updateGain()
     }
 
     private fun restore(snapshot: QueueSnapshot) {
         player.load(snapshot)
+        restoreShuffleOrder(snapshot)
+    }
+
+    private fun restoreShuffleOrder(snapshot: QueueSnapshot) {
         val indices = snapshot.entries.mapIndexed { index, entry -> entry.id to index }.toMap()
         val order = snapshot.shuffleOrder.mapNotNull(indices::get)
         if (order.size == indices.size && order.isNotEmpty() && order.toSet().size == indices.size) {
@@ -334,11 +428,18 @@ class PlaybackService : MediaSessionService() {
 
     private fun extras() = Bundle().apply {
         catalog.writeTo(this)
+        putBoolean("blocks.queue.undo", undoRemoval != null)
         effects.writeTo(this)
+        activeGain?.let { putFloat("blocks.audio.applied-gain-db", it) }
         putString("blocks.audio.decoder", decoderName)
-        putString("blocks.audio.route", routeName)
+        route?.let { device ->
+            putString("blocks.audio.route", device.productName.toString())
+            putString("blocks.audio.route-kind", device.routeLabel())
+        }
+        mixerFormats?.let { putStringArrayList("blocks.audio.usb-mixers", ArrayList(it)) }
         putInt("blocks.audio.output-rate", output?.sampleRate ?: 0)
         putInt("blocks.audio.output-encoding", output?.encoding ?: 0)
+        putInt("blocks.audio.output-channels", output?.channelConfig?.let(Integer::bitCount) ?: 0)
         putBoolean("blocks.audio.output-offload", output?.offload == true)
         putLong("blocks.timer.deadline", timerDeadline)
         putInt("blocks.timer.tracks", remainingTracks)
@@ -350,6 +451,56 @@ class PlaybackService : MediaSessionService() {
         val extras = extras()
         current.connectedControllers.filter { it.uid == applicationInfo.uid }.forEach {
             current.setSessionExtras(it, extras)
+        }
+    }
+
+    private fun updateRoute(device: AudioDeviceInfo?) {
+        if (route?.id == device?.id) return
+        route = device
+        mixerFormats = null
+        mixerScan?.cancel()
+        publishExtras()
+        if (device?.routeLabel() != "USB" || android.os.Build.VERSION.SDK_INT < 34) return
+        mixerScan = historyJobs.launch {
+            val formats = withContext(Dispatchers.IO) {
+                runCatching { getSystemService(AudioManager::class.java).usbMixerFormats(device) }.getOrNull()
+            }
+            if (route?.id == device.id) {
+                mixerFormats = formats
+                publishExtras()
+            }
+        }
+    }
+
+    private fun applyGain(tags: Gains?) {
+        activeGain = when {
+            effects.bypass || effects.gainMode == GainMode.Off -> null
+            effects.gainMode == GainMode.Album -> tags?.album ?: tags?.track
+            else -> tags?.track
+        }?.takeIf { it.isFinite() && it in -48f..0f }
+        player.volume = activeGain?.let { 10f.pow(it / 20f) } ?: 1f
+    }
+
+    private fun updateGain(force: Boolean = false) {
+        val song = player.currentMediaItem?.let(Song::from)
+        val key = if (effects.bypass || effects.gainMode == GainMode.Off || song == null) null
+            else song.uri to song.modified
+        if (!force && key == gainSource) return
+        gainSource = key
+        gainScan?.cancel()
+        val cached = key?.let(gainCache::get)
+        applyGain(cached)
+        publishExtras()
+        if (key == null || cached != null) return
+        gainScan = historyJobs.launch {
+            val tags = withContext(Dispatchers.IO) {
+                NativeFlac.source(contentResolver, Uri.parse(key.first)).let { Gains(it?.trackGainDb, it?.albumGainDb) }
+            }
+            if (gainSource == key) {
+                gainCache.put(key, tags)
+                applyGain(tags)
+                publishExtras()
+            }
         }
     }
 
@@ -432,6 +583,7 @@ class PlaybackService : MediaSessionService() {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             finishListen()
             resetListen()
+            updateGain()
             if (remainingTracks > 0 &&
                 (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
             ) {
@@ -457,6 +609,14 @@ class PlaybackService : MediaSessionService() {
 
         override fun onEvents(player: Player, events: Player.Events) {
             if (timerDeadline > 0 && SystemClock.elapsedRealtime() >= timerDeadline) stopForTimer()
+            if (events.contains(Player.EVENT_TIMELINE_CHANGED)) {
+                val undo = undoRemoval
+                if (undo != null && (player.mediaItemCount != undo.remaining.size ||
+                        undo.remaining.indices.any { player.getMediaItemAt(it).mediaId != undo.remaining[it] })) {
+                    undoRemoval = null
+                    publishExtras()
+                }
+            }
             if (events.contains(Player.EVENT_IS_PLAYING_CHANGED)) trackListen()
             if (events.containsAny(
                     Player.EVENT_TIMELINE_CHANGED, Player.EVENT_POSITION_DISCONTINUITY,
@@ -475,10 +635,7 @@ class PlaybackService : MediaSessionService() {
         effects = PlaybackEffects(this)
         renderers = BlocksRenderers(
             this,
-            onRouteChanged = { name ->
-                routeName = name
-                publishExtras()
-            },
+            onRouteChanged = ::updateRoute,
             onTrackCreated = { sessionId ->
                 effects.attach(sessionId)
                 publishExtras()
@@ -522,6 +679,7 @@ class PlaybackService : MediaSessionService() {
             })
         }
         restore(saved)
+        updateGain()
         lastSnapshot = saved
         player.addListener(listener)
         val activity = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
@@ -547,18 +705,27 @@ class PlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
+    private fun shuffleOrder(entries: List<QueueEntry>): List<String> {
+        val timeline = player.currentTimeline
+        return buildList {
+            var step = timeline.getFirstWindowIndex(true)
+            while (step != C.INDEX_UNSET) {
+                entries.getOrNull(step)?.let { add(it.id) }
+                step = timeline.getNextWindowIndex(step, Player.REPEAT_MODE_OFF, true)
+            }
+        }
+    }
+
+    private fun removal(removed: Set<String>): QueueRemoval {
+        val entries = player.queueEntries()
+        return QueueRemoval(catalog.activeId, player.snapshot(entries, shuffleOrder(entries)), removed)
+    }
+
     private fun persist(timelineChanged: Boolean = false) {
         val previous = lastSnapshot
         val entries = if (timelineChanged || previous == null) player.queueEntries() else previous.entries
         val order = if (timelineChanged || previous == null || previous.shuffleOrder.size != entries.size) {
-            val timeline = player.currentTimeline
-            buildList {
-                var step = timeline.getFirstWindowIndex(true)
-                while (step != C.INDEX_UNSET) {
-                    entries.getOrNull(step)?.let { add(it.id) }
-                    step = timeline.getNextWindowIndex(step, Player.REPEAT_MODE_OFF, true)
-                }
-            }
+            shuffleOrder(entries)
         } else previous.shuffleOrder
         val snapshot = player.snapshot(entries, order)
         if (snapshot != previous) {

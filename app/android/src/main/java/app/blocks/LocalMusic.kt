@@ -5,8 +5,11 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.util.UnstableApi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
@@ -26,11 +29,22 @@ internal data class Song(
     val durationMs: Long = 0,
     val size: Long = -1,
     val modified: Long = -1,
+    val clip: TrackClip? = null,
+    val cueScanned: Boolean = false,
 ) {
+    val key: String get() = clip?.let { "$uri#blocks-cue-${it.startUs}" } ?: uri
+
+    @androidx.annotation.OptIn(UnstableApi::class)
     fun mediaItem(entryId: String = UUID.randomUUID().toString()) = MediaItem.Builder()
         .setMediaId(entryId)
         .setUri(uri)
         .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse(uri)).build())
+        .apply {
+            clip?.let {
+                setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+                    .setStartPositionUs(it.startUs).setEndPositionUs(it.endUs ?: C.TIME_END_OF_SOURCE).build())
+            }
+        }
         .setMediaMetadata(MediaMetadata.Builder().setTitle(title).setArtist(artist).setAlbumTitle(album)
             .setTrackNumber(number.takeIf { it > 0 })
             .setAlbumArtist(albumArtist.takeIf(String::isNotBlank)).setGenre(genre.takeIf(String::isNotBlank))
@@ -39,6 +53,10 @@ internal data class Song(
                 putLong("blocks.duration", durationMs)
                 putLong("blocks.size", size)
                 putLong("blocks.modified", modified)
+                clip?.let {
+                    putLong("blocks.cue.start", it.startUs)
+                    it.endUs?.let { end -> putLong("blocks.cue.end", end) }
+                }
             }).build())
         .build()
 
@@ -60,7 +78,21 @@ internal data class Song(
             item.mediaMetadata.extras?.getLong("blocks.duration") ?: 0,
             item.mediaMetadata.extras?.getLong("blocks.size", -1) ?: -1,
             item.mediaMetadata.extras?.getLong("blocks.modified", -1) ?: -1,
+            item.mediaMetadata.extras?.let { extras ->
+                TrackClip.from(extras.getLong("blocks.cue.start", -1), extras.getLong("blocks.cue.end", -1))
+            },
         )
+    }
+}
+
+internal data class TrackClip(val startUs: Long, val endUs: Long?) {
+    companion object {
+        fun from(start: Long, end: Long) = when {
+            start < 0 -> null
+            end < 0 -> TrackClip(start, null)
+            end > start -> TrackClip(start, end)
+            else -> null
+        }
     }
 }
 
@@ -77,7 +109,7 @@ internal class LocalMusic(private val context: Context) {
     )
 
     suspend fun scan(tree: Uri, previous: List<Song> = emptyList()): List<Song> {
-        val indexed = previous.associateBy(Song::uri)
+        val indexed = previous.filter { it.clip == null }.associateBy(Song::uri)
         val resolver = context.contentResolver
         val rootId = DocumentsContract.getTreeDocumentId(tree)
         val folders = ArrayDeque<Pair<String, String>>()
@@ -101,21 +133,78 @@ internal class LocalMusic(private val context: Context) {
                     }
                 }
             }
+            val audio = mutableListOf<Pair<Document, Song>>()
             for (document in documents) {
                 currentCoroutineContext().ensureActive()
                 if (document.mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     folders.add(document.id to listOf(path, document.name).filter(String::isNotEmpty).joinToString("/"))
+                } else if (document.name.endsWith(".cue", ignoreCase = true)) {
+                    continue
                 } else if (document.mime.startsWith("audio/") || document.name.substringAfterLast('.', "").lowercase() in extensions) {
                     val uri = DocumentsContract.buildDocumentUriUsingTree(tree, document.id)
                     val cached = indexed[uri.toString()]
                     val track = if (cached != null && document.modified > 0 && document.size >= 0 &&
                         document.modified == cached.modified && document.size == cached.size
                     ) cached.copy(folder = path) else readSong(uri, document.name, path).copy(size = document.size, modified = document.modified)
+                    audio.add(document to track)
+                }
+            }
+            val byName = audio.groupBy({ it.first.name.lowercase() }, { it.second })
+            val split = mutableMapOf<String, List<Song>>()
+            val sheets = documents.filter { it.name.endsWith(".cue", ignoreCase = true) }.sortedBy { it.name.lowercase() }
+            for (sheet in sheets) {
+                currentCoroutineContext().ensureActive()
+                val cue = try {
+                    resolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, sheet.id))?.use(::readCue)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                for ((name, segments) in cue.tracks.groupBy { it.file.lowercase() }) {
+                    val source = byName[name]?.singleOrNull() ?: continue
+                    if (source.uri in split || (source.durationMs > 0 &&
+                        segments.last().startUs / 1_000 >= source.durationMs)) continue
+                    split[source.uri] = segments.mapIndexed { index, segment ->
+                        val endUs = segments.getOrNull(index + 1)?.startUs
+                        val duration = ((endUs?.div(1_000) ?: source.durationMs) - segment.startUs / 1_000).coerceAtLeast(0)
+                        source.copy(
+                            title = segment.title.ifBlank { "${source.title} · ${segment.number}" },
+                            artist = segment.performer.ifBlank { cue.performer.ifBlank { source.artist } },
+                            album = cue.title.ifBlank { source.album },
+                            albumArtist = cue.performer.ifBlank { source.albumArtist },
+                            number = segment.number,
+                            durationMs = duration,
+                            clip = TrackClip(segment.startUs, endUs),
+                        )
+                    }
+                }
+            }
+            for ((document, track) in audio) {
+                currentCoroutineContext().ensureActive()
+                val external = split[track.uri]
+                if (external != null) {
+                    songs.addAll(external)
+                } else if (!track.cueScanned && (document.name.endsWith(".flac", ignoreCase = true) ||
+                    document.mime.equals("audio/flac", ignoreCase = true))) {
+                    val inspected = NativeFlac.source(resolver, Uri.parse(track.uri))
+                    val embedded = inspected?.cueBoundaries.orEmpty().zipWithNext()
+                    if (embedded.isEmpty()) songs.add(track.copy(cueScanned = inspected != null))
+                    else for ((index, range) in embedded.withIndex()) {
+                        val (start, end) = range
+                        songs.add(track.copy(
+                            title = "${track.title} · ${index + 1}",
+                            number = index + 1,
+                            durationMs = (end - start) / 1_000,
+                            clip = TrackClip(start, end),
+                        ))
+                    }
+                } else {
                     songs.add(track)
                 }
             }
         }
-        return songs.distinctBy(Song::uri).sortedWith(compareBy({ it.folder.lowercase() }, { it.disc }, { it.number }, { it.title.lowercase() }))
+        return songs.distinctBy(Song::key).sortedWith(compareBy({ it.folder.lowercase() }, { it.disc }, { it.number }, { it.title.lowercase() }))
     }
 
     fun readSong(uri: Uri, fileName: String, folder: String = ""): Song {
@@ -180,6 +269,8 @@ internal object SongJson {
         value.optString("album"), value.optString("folder"), value.optInt("number"),
         value.optString("albumArtist"), value.optString("genre"), value.optInt("disc"), value.optLong("duration"),
         value.optLong("size", -1), value.optLong("modified", -1),
+        TrackClip.from(value.optLong("cueStartUs", -1), value.optLong("cueEndUs", -1)),
+        value.optBoolean("cueScanned"),
     )
 
     fun write(song: Song) = JSONObject()
@@ -187,4 +278,11 @@ internal object SongJson {
         .put("album", song.album).put("folder", song.folder).put("number", song.number)
         .put("albumArtist", song.albumArtist).put("genre", song.genre).put("disc", song.disc)
         .put("duration", song.durationMs).put("size", song.size).put("modified", song.modified)
+        .put("cueScanned", song.cueScanned)
+        .apply {
+            song.clip?.let {
+                put("cueStartUs", it.startUs)
+                it.endUs?.let { end -> put("cueEndUs", end) }
+            }
+        }
 }

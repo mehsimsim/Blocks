@@ -140,7 +140,7 @@ internal fun RenderLook(
         for (node in recipe.children) {
             if (node.type == "song-list") {
                 val tracks = if (node.value == "recent") recent else library
-                itemsIndexed(tracks, key = { _, song -> "${node.key}:${song.uri}" }) { index, song ->
+                itemsIndexed(tracks, key = { _, song -> "${node.key}:${song.key}" }) { index, song ->
                     SongLabel(song, Modifier.fillMaxWidth().clickable { play(tracks, index) }.padding(vertical = 8.dp))
                 }
             } else {

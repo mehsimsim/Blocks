@@ -2,6 +2,7 @@ package app.blocks
 
 import android.content.ContentResolver
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioRouting
 import android.media.AudioTrack
 import android.net.Uri
@@ -37,14 +38,20 @@ internal object NativeFlac {
 
     private external fun inspect(fd: Int): Array<String?>?
 
-    data class Source(val codec: String, val rate: Int?, val bits: Int?, val channels: Int?, val lyrics: String?)
+    data class Source(
+        val codec: String, val rate: Int?, val bits: Int?, val channels: Int?, val lyrics: String?,
+        val trackGainDb: Float?, val albumGainDb: Float?,
+        val cueBoundaries: List<Long>,
+    )
 
     fun source(resolver: ContentResolver, uri: Uri): Source? {
         if (!available || uri.scheme != "content") return null
         return runCatching {
             resolver.openFileDescriptor(uri, "r")?.use { descriptor ->
-                inspect(descriptor.fd)?.takeIf { it.size == 5 }?.let {
-                    Source(it[0].orEmpty(), it[1]?.toIntOrNull(), it[2]?.toIntOrNull(), it[3]?.toIntOrNull(), it[4])
+                inspect(descriptor.fd)?.takeIf { it.size >= 5 }?.let {
+                    Source(it[0].orEmpty(), it[1]?.toIntOrNull(), it[2]?.toIntOrNull(), it[3]?.toIntOrNull(), it[4],
+                        it.getOrNull(5)?.toFloatOrNull(), it.getOrNull(6)?.toFloatOrNull(),
+                        it.getOrNull(7)?.split(',')?.mapNotNull(String::toLongOrNull).orEmpty())
                 }
             }
         }.getOrNull()
@@ -53,21 +60,21 @@ internal object NativeFlac {
     external fun verifyPackage(publicKey: ByteArray, records: ByteArray, signature: ByteArray): Boolean
 
     external fun open(configuration: ByteArray, appleLossless: Boolean): Long
-    external fun decode(handle: Long, input: ByteBuffer, offset: Int, length: Int, output: ByteBuffer): Int
+    external fun decodeFrame(handle: Long, input: ByteBuffer, offset: Int, length: Int, output: ByteBuffer, reset: Boolean): Int
     external fun close(handle: Long)
 }
 
 @UnstableApi
 internal class BlocksRenderers(
     context: Context,
-    private val onRouteChanged: (String?) -> Unit,
+    private val onRouteChanged: (AudioDeviceInfo?) -> Unit,
     private val onTrackCreated: (Int) -> Unit,
 ) : DefaultRenderersFactory(context) {
     private val main = Handler(Looper.getMainLooper())
     private var observedTrack: AudioTrack? = null
     private var observerReleased = false
     private val routeListener = AudioRouting.OnRoutingChangedListener { routing ->
-        if (routing === observedTrack) onRouteChanged(routing.routedDevice?.productName?.toString())
+        if (routing === observedTrack) onRouteChanged(routing.routedDevice)
     }
 
     init {
@@ -90,7 +97,7 @@ internal class BlocksRenderers(
                     observedTrack = track
                     track.addOnRoutingChangedListener(routeListener, main)
                     onTrackCreated(track.audioSessionId)
-                    onRouteChanged(track.routedDevice?.productName?.toString())
+                    onRouteChanged(track.routedDevice)
                 }
             }
         }.build()
@@ -207,7 +214,7 @@ private class RustLosslessDecoder(
     override fun decode(input: DecoderInputBuffer, output: SimpleDecoderOutputBuffer, reset: Boolean): DecoderException? {
         val data = input.data ?: return DecoderException("Missing $codec frame")
         val pcm = output.init(input.timeUs, capacity)
-        val written = NativeFlac.decode(handle, data, data.position(), data.remaining(), pcm)
+        val written = NativeFlac.decodeFrame(handle, data, data.position(), data.remaining(), pcm, reset)
         if (written <= 0 || written > capacity) return DecoderException("Could not decode $codec frame")
         pcm.limit(written)
         return null

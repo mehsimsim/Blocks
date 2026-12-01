@@ -24,8 +24,8 @@ internal object PlaylistFiles {
             }
             data.toByteArray()
         }
-        val byUri = library.associateBy(Song::uri)
-        val byPath = library.mapNotNull { song -> path(song)?.let { it to song } }.groupBy({ it.first }, { it.second })
+        val byUri = library.associateBy(Song::key)
+        val byPath = library.filter { it.clip == null }.mapNotNull { song -> path(song)?.let { it to song } }.groupBy({ it.first }, { it.second })
         val byName = byPath.entries.flatMap { (path, songs) -> songs.map { path.substringAfterLast('/') to it } }
             .groupBy({ it.first }, { it.second })
         val tracks = ArrayList<Song>()
@@ -61,7 +61,11 @@ internal object PlaylistFiles {
                 val label = listOf(song.artist, song.title).filter(String::isNotBlank).joinToString(" - ")
                     .replace('\n', ' ').replace('\r', ' ')
                 val relative = path(song)?.takeUnless { it.any { char -> char == '\n' || char == '\r' } }
-                val reference = if (relative?.startsWith('#') == true) "./$relative" else relative ?: song.uri
+                val reference = when {
+                    song.clip != null -> song.key
+                    relative?.startsWith('#') == true -> "./$relative"
+                    else -> relative ?: song.uri
+                }
                 writer.appendLine("#EXTINF:$duration,$label").appendLine(reference)
             }
         }

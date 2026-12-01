@@ -79,7 +79,7 @@ internal fun LibraryScreen(
     }
     val visible = remember(songs, search, view, favorites, mostPlayed, sort) {
         val source = when (view) {
-            LibraryView.Favorites -> songs.filter { it.uri in favorites }
+            LibraryView.Favorites -> songs.filter { it.key in favorites }
             LibraryView.MostPlayed -> mostPlayed
             else -> songs
         }
@@ -151,12 +151,12 @@ internal fun LibraryScreen(
                     }
                 }
             } else {
-                itemsIndexed(tracks, key = { _, song -> song.uri }) { index, song ->
+                itemsIndexed(tracks, key = { _, song -> song.key }) { index, song ->
                     ListItem(
                         headlineContent = { Text(song.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         supportingContent = { Text(song.description(), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         trailingContent = {
-                            TrackMenu(connected, song.uri in favorites, { favorite(song) }, { share(song) }) { next -> addTrack(song, next) }
+                            TrackMenu(connected, song.key in favorites, { favorite(song) }, { share(song) }) { next -> addTrack(song, next) }
                         },
                         modifier = Modifier.clickable(enabled = connected, role = Role.Button) { playFrom(tracks, index) },
                     )

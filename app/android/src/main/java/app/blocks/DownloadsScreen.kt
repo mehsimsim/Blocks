@@ -67,7 +67,7 @@ internal fun DownloadsScreen(connected: Boolean, messages: SnackbarHostState, pl
     LaunchedEffect(downloads, refresh) {
         while (true) {
             rows = withContext(Dispatchers.IO) { runCatching(downloads::list).getOrNull() }
-            val active = rows.orEmpty().any { !it.complete && !it.failed }
+            val active = rows.orEmpty().any { !it.complete && !it.failed && !it.paused }
             delay(if (active) 1_500L else 5_000L)
         }
     }
@@ -77,7 +77,7 @@ internal fun DownloadsScreen(connected: Boolean, messages: SnackbarHostState, pl
             onDismissRequest = { if (!sending) adding = false },
             title = { Text("Download audio") },
             text = {
-                OutlinedTextField(url, { url = it; error = null }, label = { Text("HTTPS audio link") },
+                OutlinedTextField(url, { url = it.take(4096); error = null }, label = { Text("HTTPS audio link") },
                     singleLine = true, isError = error != null, supportingText = { error?.let { Text(it) } })
             },
             confirmButton = {
@@ -121,7 +121,7 @@ internal fun DownloadsScreen(connected: Boolean, messages: SnackbarHostState, pl
                                 else -> "Download failed"
                             }
                             DownloadManager.STATUS_RUNNING -> "Downloading"
-                            DownloadManager.STATUS_PAUSED -> "Waiting to resume"
+                            DownloadManager.STATUS_PAUSED -> if (download.paused) "Paused" else "Waiting to resume"
                             else -> "Queued"
                         })
                         if (download.total > 0 && !download.complete && !download.failed) {
@@ -149,10 +149,17 @@ internal fun DownloadsScreen(connected: Boolean, messages: SnackbarHostState, pl
                                     pendingExport = download.id
                                     export.launch(download.title)
                                 })
-                                if (download.failed) DropdownMenuItem(text = { Text("Retry") }, onClick = {
+                                if (download.failed || download.paused) DropdownMenuItem(
+                                    text = { Text(if (download.paused) "Resume" else "Retry") }, onClick = {
                                     expanded = false
                                     change(download) { downloads.retry(download) }
                                 })
+                                if (download.managed && !download.failed && !download.paused && !download.complete) {
+                                    DropdownMenuItem(text = { Text("Pause") }, onClick = {
+                                        expanded = false
+                                        change(download) { downloads.pause(download) }
+                                    })
+                                }
                                 DropdownMenuItem(text = { Text(if (download.complete || download.failed) "Remove" else "Cancel") },
                                     onClick = {
                                         expanded = false

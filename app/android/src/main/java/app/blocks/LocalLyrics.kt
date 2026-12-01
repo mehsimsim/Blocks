@@ -7,6 +7,14 @@ import android.provider.DocumentsContract
 internal data class LyricLine(val timeMs: Long, val text: String)
 internal data class LocalLyrics(val lines: List<LyricLine>, val plain: String)
 
+internal fun LocalLyrics.forClip(clip: TrackClip): LocalLyrics? {
+    val startMs = clip.startUs / 1_000
+    val endMs = clip.endUs?.div(1_000) ?: Long.MAX_VALUE
+    val relevant = lines.filter { it.timeMs in startMs until endMs }
+        .map { it.copy(timeMs = it.timeMs - startMs) }
+    return relevant.takeIf(List<LyricLine>::isNotEmpty)?.let { LocalLyrics(it, "") }
+}
+
 private val lrcTime = Regex("\\[(\\d{1,4}):([0-5]\\d)(?:[.:](\\d{1,3}))?]")
 private val lrcOffset = Regex("^\\[offset:([+-]?\\d{1,8})]$", RegexOption.IGNORE_CASE)
 private val lrcTag = Regex("^\\[[a-zA-Z]+:.*]$")

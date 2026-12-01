@@ -74,7 +74,7 @@ internal class CollectionStore(context: Context) : SQLiteOpenHelper(context, "co
             val playlists = db.rawQuery("SELECT name, tracks FROM playlist ORDER BY id", null).use { cursor ->
                 buildList {
                     while (cursor.moveToNext()) {
-                        add(SavedPlaylist(cursor.getString(0), readEntries(cursor.getString(1)).map { it.song.uri }))
+                        add(SavedPlaylist(cursor.getString(0), readEntries(cursor.getString(1)).map { it.song.key }))
                     }
                 }
             }
@@ -100,14 +100,14 @@ internal class CollectionStore(context: Context) : SQLiteOpenHelper(context, "co
             val knownLists = db.rawQuery("SELECT name, tracks FROM playlist", null).use { cursor ->
                 buildMap {
                     while (cursor.moveToNext()) {
-                        put(cursor.getString(0).lowercase(java.util.Locale.ROOT), readEntries(cursor.getString(1)).map { it.song.uri })
+                        put(cursor.getString(0).lowercase(java.util.Locale.ROOT), readEntries(cursor.getString(1)).map { it.song.key })
                     }
                 }.toMutableMap()
             }
             for (playlist in backup.playlists) {
                 val songs = playlist.uris.mapNotNull(tracks::get)
                 if (songs.isEmpty()) continue
-                val uris = songs.map(Song::uri)
+                val uris = songs.map(Song::key)
                 var name = playlist.name
                 var version = 2
                 while (true) {
@@ -124,19 +124,19 @@ internal class CollectionStore(context: Context) : SQLiteOpenHelper(context, "co
                     version++
                 }
             }
-            for (uri in backup.favorites) tracks[uri]?.let { setFavorite(it.uri, true) }
+            for (uri in backup.favorites) tracks[uri]?.let { setFavorite(it.key, true) }
             for (listen in backup.history) {
                 val song = tracks[listen.uri] ?: continue
                 val serialized = SongJson.write(song).toString()
                 db.insertWithOnConflict("listen", null, ContentValues().apply {
-                    put("uri", song.uri)
+                    put("uri", song.key)
                     put("song", serialized)
                     put("played_at", listen.playedAt)
                     put("count", listen.count)
                 }, SQLiteDatabase.CONFLICT_IGNORE)
                 db.execSQL("UPDATE listen SET song = CASE WHEN played_at < ? THEN ? ELSE song END, " +
                     "played_at = max(played_at, ?), count = max(count, ?) WHERE uri = ?",
-                    arrayOf(listen.playedAt, serialized, listen.playedAt, listen.count, song.uri))
+                    arrayOf(listen.playedAt, serialized, listen.playedAt, listen.count, song.key))
             }
             db.setTransactionSuccessful()
         } finally {
@@ -207,13 +207,13 @@ internal class CollectionStore(context: Context) : SQLiteOpenHelper(context, "co
         db.beginTransaction()
         try {
             db.insertWithOnConflict("listen", null, ContentValues().apply {
-                put("uri", song.uri)
+                put("uri", song.key)
                 put("song", serialized)
                 put("played_at", playedAt)
                 put("count", 0)
             }, SQLiteDatabase.CONFLICT_IGNORE)
             db.execSQL("UPDATE listen SET song = ?, played_at = ?, count = count + 1 WHERE uri = ?",
-                arrayOf(serialized, playedAt, song.uri))
+                arrayOf(serialized, playedAt, song.key))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()

@@ -78,7 +78,7 @@ internal fun SettingsScreen(
         item("backup") {
             HorizontalDivider(Modifier.padding(bottom = 12.dp))
             SettingsHeading("Backup and restore")
-            Text("Save playlists, favorites, listening history, and appearance settings to a file. On another device, add the matching music folders before restoring.")
+            Text("Save queues, playlists, favorites, listening history, and appearance settings to a file. On another device, add the matching music folders before restoring.")
             if (backupBusy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 12.dp))
             FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = export, enabled = !busy && canRestore) { Text("Save backup") }

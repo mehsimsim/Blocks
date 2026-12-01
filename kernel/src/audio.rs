@@ -1,3 +1,4 @@
+use crate::loudness::{parse_gain, parse_peak, ReplayGain};
 use symphonia::core::{
     audio::{Audio, GenericAudioBufferRef},
     codecs::audio::{
@@ -8,7 +9,7 @@ use symphonia::core::{
     errors::Error,
     formats::{probe::Hint, FormatOptions, FormatReader, SeekMode, SeekTo, SeekedTo, TrackType},
     io::{MediaSource, MediaSourceStream},
-    meta::{MetadataOptions, StandardTag},
+    meta::{ChapterGroup, ChapterGroupItem, MetadataOptions, StandardTag},
     packet::PacketRef,
     units::{Duration, Time, Timestamp},
 };
@@ -81,6 +82,10 @@ impl LosslessFrames {
         }
         Ok(length)
     }
+
+    pub fn reset(&mut self) {
+        self.decoder.reset();
+    }
 }
 
 fn alac_bits(cookie: &[u8]) -> Result<u32, Error> {
@@ -108,6 +113,8 @@ pub struct SourceInfo {
     pub bits_per_sample: Option<u32>,
     pub channels: Option<usize>,
     pub lyrics: Option<String>,
+    pub replay_gain: ReplayGain,
+    pub cue_boundaries_us: Vec<i64>,
 }
 
 fn probe(
@@ -144,7 +151,7 @@ fn probe(
 }
 
 pub fn inspect(source: Box<dyn MediaSource>) -> Result<SourceInfo, Error> {
-    let (mut format, _, audio) = probe(source)?;
+    let (mut format, track, audio) = probe(source)?;
     let codec = symphonia::default::get_codecs()
         .get_audio_decoder(audio.codec)
         .ok_or(Error::Unsupported(
@@ -153,23 +160,84 @@ pub fn inspect(source: Box<dyn MediaSource>) -> Result<SourceInfo, Error> {
         .codec
         .info
         .short_name;
-    let lyrics = format.metadata().current().and_then(|revision| {
-        revision.media.tags.iter().find_map(|tag| match &tag.std {
-            Some(StandardTag::Lyrics(text))
-                if text.len() <= 256 * 1024 && !text.trim().is_empty() =>
-            {
-                Some(text.as_ref().clone())
+    let mut lyrics = None;
+    let mut replay_gain = ReplayGain::default();
+    if let Some(revision) = format.metadata().current() {
+        let track_tags = revision
+            .per_track
+            .iter()
+            .filter(|tags| tags.track_id == u64::from(track))
+            .flat_map(|tags| &tags.metadata.tags);
+        for tag in revision.media.tags.iter().chain(track_tags) {
+            match &tag.std {
+                Some(StandardTag::Lyrics(text))
+                    if text.len() <= 256 * 1024 && !text.trim().is_empty() =>
+                {
+                    lyrics = Some(text.as_ref().clone());
+                }
+                Some(StandardTag::ReplayGainTrackGain(text)) => {
+                    replay_gain.track_db = parse_gain(text).or(replay_gain.track_db);
+                }
+                Some(StandardTag::ReplayGainTrackPeak(text)) => {
+                    replay_gain.track_peak = parse_peak(text).or(replay_gain.track_peak);
+                }
+                Some(StandardTag::ReplayGainAlbumGain(text)) => {
+                    replay_gain.album_db = parse_gain(text).or(replay_gain.album_db);
+                }
+                Some(StandardTag::ReplayGainAlbumPeak(text)) => {
+                    replay_gain.album_peak = parse_peak(text).or(replay_gain.album_peak);
+                }
+                _ => {}
             }
-            _ => None,
-        })
-    });
+        }
+    }
+    let cue_boundaries_us = if audio.codec == CODEC_ID_FLAC {
+        format.chapters().and_then(flac_cues).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Ok(SourceInfo {
         codec,
         sample_rate: audio.sample_rate,
         bits_per_sample: audio.bits_per_coded_sample.or(audio.bits_per_sample),
         channels: audio.channels.as_ref().map(|mask| mask.count()),
         lyrics,
+        replay_gain,
+        cue_boundaries_us,
     })
+}
+
+fn flac_cues(group: &ChapterGroup) -> Option<Vec<i64>> {
+    let (lead_out, tracks) = group.items.split_last()?;
+    if !(2..=99).contains(&tracks.len()) {
+        return None;
+    }
+    let ChapterGroupItem::Chapter(lead_out) = lead_out else {
+        return None;
+    };
+    let mut boundaries = Vec::with_capacity(group.items.len());
+    for track in tracks {
+        let ChapterGroupItem::Group(indices) = track else {
+            return None;
+        };
+        let index = indices.items.iter().find_map(|entry| match entry {
+            ChapterGroupItem::Chapter(chapter)
+                if chapter
+                    .tags
+                    .iter()
+                    .any(|tag| matches!(tag.std, Some(StandardTag::CdTrackIndex(1)))) =>
+            {
+                Some(chapter)
+            }
+            _ => None,
+        })?;
+        boundaries.push(i64::try_from(index.start_time.as_micros()).ok()?);
+    }
+    boundaries.push(i64::try_from(lead_out.start_time.as_micros()).ok()?);
+    if boundaries[0] < 0 || boundaries.windows(2).any(|times| times[0] >= times[1]) {
+        return None;
+    }
+    Some(boundaries)
 }
 
 /// Portable demux + decoder for file, stream and future platform playback adapters.

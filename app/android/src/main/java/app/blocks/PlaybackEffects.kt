@@ -5,9 +5,15 @@ import android.media.audiofx.AudioEffect
 import android.media.audiofx.Equalizer
 import android.os.Bundle
 
+internal enum class GainMode(val label: String) {
+    Off("Off"), Track("Track"), Album("Album"),
+}
+
 internal class PlaybackEffects(context: Context) {
     private val prefs = context.getSharedPreferences("audio-effects", Context.MODE_PRIVATE)
     var bypass = prefs.getBoolean("bypass", false)
+        private set
+    var gainMode = GainMode.entries.firstOrNull { it.name == prefs.getString("replay-gain", null) } ?: GainMode.Off
         private set
     private var preset = prefs.getInt("preset", -1)
     private var sessionId = 0
@@ -46,8 +52,14 @@ internal class PlaybackEffects(context: Context) {
         return true
     }
 
+    fun selectGain(mode: GainMode) {
+        gainMode = mode
+        prefs.edit().putString("replay-gain", mode.name).apply()
+    }
+
     fun writeTo(bundle: Bundle) {
         bundle.putBoolean("blocks.effects.bypass", bypass)
+        bundle.putString("blocks.effects.replay-gain", gainMode.name)
         bundle.putInt("blocks.effects.preset", preset)
         bundle.putStringArrayList("blocks.effects.presets", ArrayList(presetNames()))
         val active = runCatching { equalizer?.enabled == true }.getOrDefault(false)

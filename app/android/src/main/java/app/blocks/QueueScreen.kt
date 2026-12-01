@@ -30,6 +30,7 @@ internal fun QueueScreen(
     queue: QueueSnapshot,
     catalog: QueueCatalog,
     connected: Boolean,
+    canUndoRemoval: Boolean,
     edit: (QueueAction, String, String, Int, List<String>) -> Unit,
     moveTo: (String, String) -> Unit,
     savePlaylist: (String) -> Unit,
@@ -39,7 +40,7 @@ internal fun QueueScreen(
         edit(action, id, name, offset, emptyList())
     }
     var selecting by rememberSaveable(active.id) { mutableStateOf(false) }
-    var selectedIds by rememberSaveable(active.id) { mutableStateOf(arrayListOf<String>()) }
+    var selectedIds by rememberSaveable(active.id) { mutableStateOf<List<String>>(emptyList()) }
     var clearing by rememberSaveable(active.id) { mutableStateOf(false) }
     val list = rememberLazyListState()
     val reorder by rememberUpdatedState(moveTo)
@@ -62,12 +63,12 @@ internal fun QueueScreen(
         queue.entries.mapNotNull { it.id.takeIf(ids::contains) }
     }
     fun toggle(id: String) {
-        selectedIds = if (id in selectedIds) ArrayList(selectedEntries - id)
-            else if (selectedEntries.size < 1_000) ArrayList(selectedEntries + id) else selectedIds
+        selectedIds = if (id in selectedIds) selectedEntries - id
+            else if (selectedEntries.size < 1_000) selectedEntries + id else selectedIds
     }
     fun endSelection() {
         selecting = false
-        selectedIds = arrayListOf()
+        selectedIds = emptyList()
     }
     if (clearing) AlertDialog(
         onDismissRequest = { clearing = false },
@@ -138,7 +139,7 @@ internal fun QueueScreen(
             if (selecting) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.Center) {
                     Text("${selectedEntries.size} selected", Modifier.align(Alignment.CenterVertically))
-                    TextButton(onClick = { selectedIds = ArrayList(queue.entries.map(QueueEntry::id)) },
+                    TextButton(onClick = { selectedIds = queue.entries.map(QueueEntry::id) },
                         enabled = queue.entries.size <= 1_000) { Text("Select all") }
                     TextButton(onClick = {
                         edit(QueueAction.RemoveSelected, "", "", 0, selectedEntries)
@@ -181,6 +182,9 @@ internal fun QueueScreen(
                     }
                 }
             }
+            if (canUndoRemoval && !selecting) TextButton(
+                onClick = { command(QueueAction.UndoRemoval) }, enabled = connected,
+            ) { Text("Undo removal") }
             if (queue.entries.isEmpty()) Text("Start playing or add a track from the library.", Modifier.padding(top = 16.dp))
         }
         itemsIndexed(queue.entries, key = { _, entry -> entry.id }) { index, entry ->

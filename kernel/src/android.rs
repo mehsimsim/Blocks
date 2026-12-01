@@ -10,6 +10,42 @@ use std::{
 };
 
 #[no_mangle]
+extern "system" fn Java_app_blocks_NativeDownload_plan(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    status: jint,
+    range: JByteArray<'_>,
+    length: jlong,
+    offset: jlong,
+    total: jlong,
+) -> jni::sys::jlongArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if env.get_array_length(&range).ok()? > 128 {
+            return None;
+        }
+        let range = env.convert_byte_array(&range).ok()?;
+        let plan = crate::transfer::response_plan(
+            u16::try_from(status).ok()?,
+            std::str::from_utf8(&range).ok()?,
+            u64::try_from(length).ok(),
+            u64::try_from(offset).ok()?,
+            u64::try_from(total).ok(),
+        )?;
+        let values = [
+            plan.offset as jlong,
+            plan.body_bytes.map(|v| v as jlong).unwrap_or(-1),
+            plan.total_bytes.map(|v| v as jlong).unwrap_or(-1),
+        ];
+        let result = env.new_long_array(values.len() as jint).ok()?;
+        env.set_long_array_region(&result, 0, &values).ok()?;
+        Some(result.into_raw())
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 extern "system" fn Java_app_blocks_NativeFlac_open(
     env: JNIEnv<'_>,
     _: JObject<'_>,
@@ -17,6 +53,10 @@ extern "system" fn Java_app_blocks_NativeFlac_open(
     apple_lossless: jboolean,
 ) -> jlong {
     catch_unwind(AssertUnwindSafe(|| {
+        let len = env.get_array_length(&configuration).ok()?;
+        if (apple_lossless != 0 && !matches!(len, 24 | 48)) || (apple_lossless == 0 && len != 34) {
+            return None;
+        }
         let bytes = env.convert_byte_array(&configuration).ok()?;
         let decoder = if apple_lossless != 0 {
             LosslessFrames::alac(&bytes)
@@ -32,7 +72,7 @@ extern "system" fn Java_app_blocks_NativeFlac_open(
 }
 
 #[no_mangle]
-extern "system" fn Java_app_blocks_NativeFlac_decode(
+extern "system" fn Java_app_blocks_NativeFlac_decodeFrame(
     env: JNIEnv<'_>,
     _: JObject<'_>,
     handle: jlong,
@@ -40,12 +80,13 @@ extern "system" fn Java_app_blocks_NativeFlac_decode(
     offset: jint,
     length: jint,
     output: JByteBuffer<'_>,
+    reset: jboolean,
 ) -> jint {
     catch_unwind(AssertUnwindSafe(|| {
         let offset = usize::try_from(offset).ok()?;
         let length = usize::try_from(length).ok()?;
         if handle == 0
-            || length == 0
+            || !(1..=16 * 1024 * 1024).contains(&length)
             || offset.checked_add(length)? > env.get_direct_buffer_capacity(&input).ok()?
         {
             return None;
@@ -53,10 +94,21 @@ extern "system" fn Java_app_blocks_NativeFlac_decode(
         let input = env.get_direct_buffer_address(&input).ok()?;
         let capacity = env.get_direct_buffer_capacity(&output).ok()?;
         let output = env.get_direct_buffer_address(&output).ok()?;
+        let start = (input as usize).checked_add(offset)?;
+        let output_start = output as usize;
+        if !(1..=8 * 1024 * 1024).contains(&capacity)
+            || (start < output_start.checked_add(capacity)?
+                && output_start < start.checked_add(length)?)
+        {
+            return None;
+        }
 
         // Media3 lends distinct direct buffers on its decoder thread. release() joins
         // that thread before reclaiming the handle, and these slices never escape this call.
         let decoder = unsafe { &mut *(handle as *mut LosslessFrames) };
+        if reset != 0 {
+            decoder.reset();
+        }
         let encoded = unsafe { slice::from_raw_parts(input.add(offset), length) };
         let decoded = unsafe { slice::from_raw_parts_mut(output, capacity) };
         jint::try_from(decoder.decode(encoded, decoded).ok()?).ok()
@@ -97,6 +149,20 @@ extern "system" fn Java_app_blocks_NativeFlac_inspect(
             info.bits_per_sample.map(|v| v.to_string()),
             info.channels.map(|v| v.to_string()),
             info.lyrics,
+            info.replay_gain
+                .adjustment_db(false, 0.0)
+                .map(|v| v.to_string()),
+            info.replay_gain
+                .album_db
+                .and_then(|_| info.replay_gain.adjustment_db(true, 0.0))
+                .map(|v| v.to_string()),
+            (!info.cue_boundaries_us.is_empty()).then(|| {
+                info.cue_boundaries_us
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }),
         ];
         let result = env
             .new_object_array(values.len() as jint, "java/lang/String", JObject::null())
