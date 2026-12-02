@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "wide": "split",
+  "root": {
+    "type": "column",
+    "key": "player",
+    "children": [
+      { "type": "cover", "key": "cover", "data": "player.current" },
+      { "type": "track-title", "key": "identity" },
+      { "type": "progress", "key": "seek" },
+      { "type": "transport", "key": "controls" },
+      {
+        "type": "row",
+        "key": "listening-tools",
+        "children": [
+          { "type": "lyrics", "key": "lyrics" },
+          { "type": "up-next", "key": "up-next" }
+        ]
+      }
+    ]
+  }
+}

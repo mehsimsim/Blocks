@@ -31,6 +31,7 @@ internal fun QueueScreen(
     catalog: QueueCatalog,
     connected: Boolean,
     canUndoRemoval: Boolean,
+    pageStyle: PageStyle,
     edit: (QueueAction, String, String, Int, List<String>) -> Unit,
     moveTo: (String, String) -> Unit,
     savePlaylist: (String) -> Unit,
@@ -193,6 +194,9 @@ internal fun QueueScreen(
             ListItem(
                 headlineContent = { Text(song.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 supportingContent = { Text(if (index == queue.index) "Current track" else song.description(), maxLines = 1) },
+                leadingContent = if (pageStyle == PageStyle.Gallery) {
+                    { TrackArtwork(song, Modifier.size(42.dp), 128) }
+                } else null,
                 trailingContent = {
                     if (selecting) Checkbox(checked = entry.id in selectedIds, onCheckedChange = null)
                     else Row(verticalAlignment = Alignment.CenterVertically) {
@@ -225,11 +229,12 @@ internal fun QueueScreen(
                         )
                     }
                 },
-                modifier = if (dragging) Modifier.zIndex(1f).graphicsLayer { translationY = dragDistance }
+                colors = pageItemColors(pageStyle, selected = index == queue.index),
+                modifier = (if (dragging) Modifier.zIndex(1f).graphicsLayer { translationY = dragDistance }
                 else if (selecting) Modifier.toggleable(
                     value = entry.id in selectedIds, role = Role.Checkbox, onValueChange = { toggle(entry.id) },
                 )
-                else Modifier.clickable(enabled = connected) { command(QueueAction.Play, entry.id) },
+                else Modifier.clickable(enabled = connected) { command(QueueAction.Play, entry.id) }).pageItem(pageStyle),
             )
         }
     }

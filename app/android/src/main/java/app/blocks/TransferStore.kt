@@ -45,6 +45,18 @@ internal class TransferStore(private val context: Context) {
 
     private fun key(id: Int) = "transfer-$id"
 
+    fun unmeteredOnly(): Boolean = prefs.getBoolean("unmetered-only", false)
+
+    fun setUnmeteredOnly(value: Boolean) = synchronized(lock) {
+        if (unmeteredOnly() == value) return
+        val pending = records().filter { it.queued && !completeFile(it).isFile }
+            .map { it.copy(revision = it.revision + 1) }
+        val edit = prefs.edit().putBoolean("unmetered-only", value)
+        for (item in pending) edit.putString(key(item.id), item.encode())
+        check(edit.commit())
+        for (item in pending) schedule(item)
+    }
+
     private fun load(id: Int): Transfer? = prefs.getString(key(id), null)?.let(Transfer::decode)
 
     fun exists(id: Int): Boolean = synchronized(lock) { prefs.contains(key(id)) }
@@ -158,7 +170,7 @@ internal class TransferStore(private val context: Context) {
     private fun schedule(item: Transfer) {
         val job = JobInfo.Builder(item.id, ComponentName(context, AudioTransferService::class.java))
             .setExtras(PersistableBundle().apply { putInt("revision", item.revision) })
-            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+            .setRequiredNetworkType(if (unmeteredOnly()) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
             .setBackoffCriteria(15_000, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
             .setPersisted(true)
             .build()

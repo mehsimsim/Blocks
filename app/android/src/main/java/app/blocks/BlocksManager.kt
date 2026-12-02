@@ -1,5 +1,6 @@
 package app.blocks
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -7,12 +8,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BlocksManager(
     packages: List<BlockLibrary.Installed>,
+    bundled: BlockAppearance,
     pending: BlockLibrary.Staged?,
     busy: Boolean,
     choose: () -> Unit,
@@ -30,6 +33,7 @@ internal fun BlocksManager(
     var restoring by remember { mutableStateOf<BlockLibrary.Installed?>(null) }
     var enteringLink by rememberSaveable { mutableStateOf(false) }
     var link by remember { mutableStateOf("") }
+    val overridden = packages.flatMap { it.selected }.toSet()
     if (enteringLink) AlertDialog(
         onDismissRequest = { enteringLink = false; link = "" },
         title = { Text("Install from link") },
@@ -108,12 +112,28 @@ internal fun BlocksManager(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = choose, enabled = !busy) { Text("Install file") }
                 TextButton(onClick = { enteringLink = true }, enabled = !busy) { Text("Install from link") }
-                TextButton(onClick = reset, enabled = !busy && packages.isNotEmpty()) {
-                    Text("Restore default look")
-                }
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (packages.isEmpty() && !busy) Text("No add-ons installed.")
+        }
+        item(key = "bundled-appearance") {
+            Column(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.large)
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Text(bundledLookName, style = MaterialTheme.typography.titleLarge)
+                Text("Bundled appearance", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (bundled.choices.isNotEmpty()) {
+                    Text(
+                        when (overridden.size) {
+                            0 -> "Active on every surface"
+                            bundled.choices.size -> "All surfaces use installed looks"
+                            else -> (bundled.choices - overridden).joinToString { it.label }
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                TextButton(onClick = reset, enabled = !busy && overridden.isNotEmpty()) { Text("Restore bundled look") }
+            }
         }
         items(packages, key = { it.id }) { installed ->
             val block = installed.block

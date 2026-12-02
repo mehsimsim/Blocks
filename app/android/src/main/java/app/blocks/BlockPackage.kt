@@ -31,17 +31,10 @@ internal class BlockPackage private constructor(
     val parts: Set<String>,
     val endpoints: List<Endpoint>,
     val codeEntry: String?,
-    val home: LookNode?,
-    val player: LookNode?,
-    val miniPlayer: MiniPlayerLook?,
-    val theme: BlockTheme?,
+    val appearance: BlockAppearance,
 ) {
-    val choices: Set<BlockChoice> = buildSet {
-        if (theme != null) add(BlockChoice.Theme)
-        if (home != null) add(BlockChoice.Home)
-        if (player != null) add(BlockChoice.Player)
-        if (miniPlayer != null) add(BlockChoice.MiniPlayer)
-    }
+    val choices get() = appearance.choices
+    val miniPlayer get() = appearance.miniPlayer
 
     val offlineLyricEndpoints = if (codeEntry == null) emptySet()
         else endpoints.filter { it.offlineLyrics }.map { it.id }.toSet()
@@ -180,7 +173,7 @@ internal class BlockPackage private constructor(
             val name = manifest.getString("name")
             val author = manifest.getString("author")
             val release = manifest.getString("version")
-            require(id.length <= 120 && '.' in id && blockId.matches(id) && version.matches(release))
+            require(id.length <= 120 && '.' in id && id != bundledLookId && blockId.matches(id) && version.matches(release))
             require(name.isNotBlank() && name.length <= 100 && author.isNotBlank() && author.length <= 120)
             val parts = manifest.getJSONObject("parts")
             val kinds = parts.keys().asSequence().toSet()
@@ -188,14 +181,7 @@ internal class BlockPackage private constructor(
             // Only the currently implemented activation surfaces are installable.
             require("audio" !in kinds && !manifest.has("settings")) { "Audio presets and module settings require a later host." }
             if (manifest.has("assets")) manifest.getJSONArray("assets").strings().forEach { reference(it) }
-            val look = parts.optJSONObject("look")?.getJSONObject("pages")
-            require(!parts.has("look") || look != null)
-            require(look == null || look.length() in 1..3 &&
-                look.keys().asSequence().all { it in setOf("home", "player", "mini-player") }) {
-                "This add-on includes an unsupported look surface."
-            }
-            val theme = parts.optJSONObject("theme")?.let { BlockTheme.read(json(it.getString("entry"))) }
-            require(!parts.has("theme") || theme != null)
+            val appearance = BlockAppearance.read(parts, ::json)
             val code = parts.optJSONObject("code")
             require(!parts.has("code") || code != null)
             val codeFile = code?.let { reference(it.getString("entry"), ".wasm") }
@@ -229,21 +215,16 @@ internal class BlockPackage private constructor(
                     Endpoint(key, label, declared, origins, signIn, downloads, permissions.getBoolean("javascript"))
                 }.also { list -> require(list.distinctBy(Endpoint::id).size == list.size) }
             }
-            fun page(name: String) = look?.takeIf { it.has(name) }?.let { json(it.get(name) as String) }
-
             return BlockPackage(
                 id, name, author, release, fingerprint, digest, kinds, endpoints,
                 codeFile?.takeIf { it.size in 8..offlineComponentLimit }?.name,
-                page("home")?.let { LookNode.read(it, "home") },
-                page("player")?.let { LookNode.read(it, "player") },
-                page("mini-player")?.let(MiniPlayerLook::read),
-                theme,
+                appearance,
             )
         }
 
         private fun JSONArray.strings() = List(length()) { get(it) as String }
 
-        private fun strictObject(bytes: ByteArray): JSONObject {
+        internal fun strictObject(bytes: ByteArray): JSONObject {
             val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
             JsonReader(StringReader(text)).use { reader ->

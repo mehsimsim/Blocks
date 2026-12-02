@@ -25,6 +25,7 @@ internal data class LibraryBackup(
     val modules: List<SavedModule>,
     val lyricsOrder: List<BlockLibrary.LyricsSource>,
     val queues: List<SavedQueue> = emptyList(),
+    val appearance: AppearancePreferences? = null,
 ) {
     fun matchTracks(available: Sequence<Song>): Map<String, Song> {
         val direct = available.associateBy(Song::key).toMutableMap()
@@ -68,6 +69,9 @@ internal data class LibraryBackup(
             .put("addOns", JSONArray(addons))
             .put("lyricsOrder", JSONArray(lyricsOrder.map { JSONArray().put(it.id).put(it.endpoint) }))
             .put("queues", JSONArray(savedQueues))
+            .put("appearance", appearance?.let {
+                JSONObject().put("colorMode", it.colorMode.name).put("coverAccents", it.coverAccents)
+            })
             .toString().toByteArray(Charsets.UTF_8)
         require(payload.size <= maxBytes) { "This backup exceeds 32 MiB." }
         output.write(payload)
@@ -153,8 +157,13 @@ internal data class LibraryBackup(
                     value.getBoolean("shuffle"), value.getInt("repeat"),
                     List(shuffleOrder.length()) { shuffleOrder.getInt(it) })
             }
+            val reduce = json.getBoolean("reduceMotion")
+            val appearance = json.optJSONObject("appearance")?.let { value ->
+                val mode = ColorMode.entries.firstOrNull { it.name == value.optString("colorMode") } ?: ColorMode.System
+                AppearancePreferences(mode, reduce, value.optBoolean("coverAccents", true))
+            }
             return LibraryBackup(roots, CollectionStore.Backup(playlists, json.getJSONArray("favorites").strings().toSet(), history),
-                json.getBoolean("reduceMotion"), modules, order, queues)
+                reduce, modules, order, queues, appearance)
         }
 
         private fun JSONArray.strings() = List(length()) { get(it) as String }

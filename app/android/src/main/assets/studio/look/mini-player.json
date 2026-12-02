@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "root": {
+    "type": "row",
+    "key": "mini",
+    "children": [
+      { "type": "track-details", "key": "identity" },
+      { "type": "play-pause", "key": "toggle" },
+      { "type": "next", "key": "skip" }
+    ]
+  }
+}

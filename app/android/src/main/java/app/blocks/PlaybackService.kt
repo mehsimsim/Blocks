@@ -12,6 +12,7 @@ import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -173,7 +174,7 @@ class PlaybackService : MediaSessionService() {
                 val changed = when {
                     args.containsKey("preset") -> effects.choose(args.getInt("preset"))
                     args.containsKey("bypass") -> effects.bypass(args.getBoolean("bypass")).also {
-                        if (it && effects.bypass) player.playbackParameters = androidx.media3.common.PlaybackParameters.DEFAULT
+                        if (it) player.playbackParameters = effects.tuning()
                     }
                     args.containsKey("gain") -> GainMode.entries.firstOrNull { it.name == args.getString("gain") }
                         ?.let { effects.selectGain(it); true } ?: false
@@ -580,6 +581,10 @@ class PlaybackService : MediaSessionService() {
     }
 
     private val listener = object : Player.Listener {
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            effects.rememberTuning(playbackParameters)
+        }
+
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             finishListen()
             resetListen()
@@ -678,6 +683,7 @@ class PlaybackService : MediaSessionService() {
                 }
             })
         }
+        player.playbackParameters = effects.tuning()
         restore(saved)
         updateGain()
         lastSnapshot = saved

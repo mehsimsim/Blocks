@@ -19,7 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun DownloadsScreen(connected: Boolean, messages: SnackbarHostState, play: (Song) -> Unit) {
+internal fun DownloadsScreen(connected: Boolean, messages: SnackbarHostState, pageStyle: PageStyle, play: (Song) -> Unit) {
     val context = LocalContext.current.applicationContext
     val downloads = remember(context) { Downloads(context) }
     val scope = rememberCoroutineScope()
@@ -110,6 +110,11 @@ internal fun DownloadsScreen(connected: Boolean, messages: SnackbarHostState, pl
         items(rows.orEmpty(), key = Download::id, contentType = { "download" }) { download ->
             ListItem(
                 headlineContent = { Text(download.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                modifier = Modifier.pageItem(pageStyle),
+                colors = pageItemColors(pageStyle),
+                leadingContent = if (pageStyle == PageStyle.Gallery) {
+                    { StudioIcon(StudioSymbol.Downloads, Modifier.size(34.dp), MaterialTheme.colorScheme.primary) }
+                } else null,
                 supportingContent = {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(when (download.status) {

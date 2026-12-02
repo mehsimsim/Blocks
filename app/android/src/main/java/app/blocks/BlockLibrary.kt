@@ -13,9 +13,13 @@ import java.util.zip.ZipFile
 
 internal enum class BlockChoice(val key: String, val label: String) {
     Theme("theme", "Theme"),
-    Home("home", "Home look"),
-    Player("player", "Now Playing look"),
-    MiniPlayer("mini-player", "Mini-player look"),
+    Home("home", "Home"),
+    Player("player", "Now Playing"),
+    MiniPlayer("mini-player", "Mini-player"),
+    Library("library", "Library"),
+    Queue("queue", "Queue"),
+    Downloads("downloads", "Downloads"),
+    Navigation("navigation", "Navigation"),
 }
 
 internal class BlockLibrary(
@@ -142,9 +146,9 @@ internal class BlockLibrary(
         staged.file.delete()
     }
 
-    fun select(choice: BlockChoice, id: String) = synchronized(lock) {
+    fun select(choice: BlockChoice, id: String?) = synchronized(lock) {
         val catalog = readCatalog()
-        val choices = if (catalog.choices[choice] == id) catalog.choices - choice else {
+        val choices = if (id == null || catalog.choices[choice] == id) catalog.choices - choice else {
             val record = requireNotNull(catalog.records[id])
             require(choice in verified(id, record, record.active)?.choices.orEmpty())
             catalog.choices + (choice to id)

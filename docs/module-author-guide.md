@@ -1,10 +1,10 @@
 # Authoring Blocks add-ons
 
-Blocks opens local music and downloads with an empty add-on library. In **Home → Add-ons**, use **Install file** with a local `.block` or **Install from link** with a direct HTTPS download. A signed `.block` can contain independent parts. A person can combine one publisher’s Home look with another publisher’s Now Playing look and a third publisher’s theme. The mini-player has its own selection. **Restore default look** reselects the built-in appearance without removing installed packages.
+Blocks opens local music and downloads with the bundled **Blocks Studio** look. In **Home → Add-ons**, use **Install file** with a local `.block` or **Install from link** with a direct HTTPS download. Select any installed contribution in **Settings → Appearance**. Each surface has its own choice. **Restore bundled look** reselects Blocks Studio for every surface and keeps installed packages.
 
 | Part | Android source support | Authoring contract |
 | --- | --- | --- |
-| Look | Installs and renders Home, Now Playing, and mini-player recipes. | Native pieces, typed bindings, adaptive layout, explicit actions. |
+| Look | Home and Now Playing recipes, a mini-player row, Library, Queue and Downloads styles, and navigation order and labels. | Native pieces, typed bindings, adaptive layout, explicit actions. |
 | Theme | Installs and applies the initial color roles. | Typography, shapes, fonts, cover-derived color and motion are planned. |
 | Sources and metadata | Runs opt-in offline lyrics endpoints on 64-bit Android. Lists other declared endpoints. | Networked lyrics, catalog, sound, metadata, accounts, library, tracker, sync, and UI extras require additional host capabilities. |
 | Downloads | Reads and displays a separate download-only endpoint declaration. | The download endpoint resolves a file. The core owns transfer, persistence, progress, and storage. |
@@ -53,6 +53,10 @@ python3 sdk/pack.py ./night --key ./night-key.pem --output ./night.block
 
 Open the file in the manager and compare its publisher fingerprint before trusting it. Activate Theme separately. For an update, keep the same signing key and increase the version. An update with a changed key or older version is rejected. Any new code permissions shown by this Android implementation remain inactive.
 
+For separate light and dark appearances, include the optional `lightColors` object with all eight named color roles from the example. The `colors` object remains the palette used for dark appearance. Existing themes with only `colors` keep that palette in every mode. Both palettes must meet the same text contrast checks.
+
+The optional `tokens` object accepts `typeScale` from 0.92 to 1.16, `cornerRadiusDp` from 8 to 32, and `coverMotion` from 0 to 0.05. A cover motion of 0.024 changes size by up to 2.4 percent. Android text scaling and reduced-motion preferences continue to apply.
+
 ## Customize Home and Now Playing
 
 Declare `"look": {"pages": {"home": "look/home.json", "player": "look/player.json"}}` inside `parts`. Either page can be omitted. Use one JSON object per page with `schema: 1` and a `column` root.
@@ -73,15 +77,23 @@ Declare `"look": {"pages": {"home": "look/home.json", "player": "look/player.jso
 ```
 
 - Give every sibling a distinct `key` containing lowercase ASCII letters, digits, hyphens, or underscores. The current limits are 128 nodes, 12 levels of nesting, and 32 children per container.
-- The Android renderer accepts `column`, `row`, `stack`, `heading`, `spacer`, and `cover` with `data: "player.current"`. Home supports top-level `song-list` using `library.tracks` or `recent`. The `recent` binding uses the local listening history.
-- Now Playing recipes must include one top-level `track-title` and one top-level `transport`. Use `progress` for the host seek control and `lyrics` for the local lyrics sheet. The built-in shell always provides the way back to the core.
+- The Android renderer accepts `column`, `row`, `stack`, `heading`, `spacer`, and `cover` with `data: "player.current"`. Home supports top-level `song-list` using `library.tracks` or `recent`. A top-level `music-shelf` takes a `text` label and one of `library.tracks`, `recent`, `favorites`, or `albums` as its `data`. Use `now-playing` for the active track card and `library-empty` for the folder onboarding card. All these Home pieces use the host music library and playback actions.
+- Now Playing recipes must include one top-level `track-title` and one top-level `transport`. Use `progress` for seek, `lyrics` for the local lyrics sheet, and `up-next` for the queue. Add `"wide": "split"` at the top level and include exactly one top-level `cover` to place the cover beside controls in wide windows. Phones keep the declared order.
 - The manager and its restore control use host-owned components and default colors. The wider contract reserves permissions, sign-in, backup, and reset surfaces. Third-party settings and protected surface replacements are rejected by the current installer.
 
 ## Customize the mini-player
 
 Declare `"mini-player": "look/mini-player.json"` under `parts.look.pages`. The recipe uses `schema: 1` and a single `row` with distinct node keys. Supply exactly one `track-title` or `track-details` piece and one `play-pause` piece. An optional `next` button appears when room and the queue allow it. The order of the children determines the order beside the built-in artwork. Tapping the track opens Now Playing. The installer shows a read-only preview before activation. [Example manifest](../sdk/examples/mini-player/manifest.json) · [Example recipe](../sdk/examples/mini-player/look/mini-player.json)
 
-Sign the example using the same key-generation and packer workflow above. In **Home → Add-ons**, install it and select **Mini-player look**. Start a track to see the selected recipe. **Restore default look** returns to the built-in mini-player while leaving the package installed. Other look surfaces remain independently selectable.
+Sign the example using the same key-generation and packer workflow above. In **Home → Add-ons**, install it and select **Mini-player**. Start a track to see the selected recipe. Choose **Blocks Studio** for Mini-player in Appearance to restore that surface by itself.
+
+## Customize Library, Queue, Downloads, or navigation
+
+Use `library`, `queue`, or `downloads` in `parts.look.pages` to supply a page style. Its recipe accepts `schema: 1`, a `style` of `editorial`, `compact`, or `gallery`, and an optional `heading` of up to 40 characters. The host provides browsing, transport, download, and management controls. Editorial uses spaced rows, compact uses the page background, and gallery adds track artwork or download icons and enables cover grids for Library groups.
+
+The `navigation` recipe accepts `schema: 1`, a `style` of `icons-and-labels` or `labels`, and an `order` array containing `home`, `library`, `queue`, and `downloads` exactly once. The same order applies to phone tabs and the tablet rail. Settings and add-on management remain reachable from the native app header.
+
+Blocks Studio uses these schemas as bundled assets, with `app.blocks.studio` reserved for the app. To use them as a starting point, give the add-on your own package ID and sign it through the standard packer. [Bundled manifest and recipes](../app/android/src/main/assets/studio)
 
 ## Define a source or metadata endpoint
 

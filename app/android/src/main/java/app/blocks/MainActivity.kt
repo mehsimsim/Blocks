@@ -13,18 +13,22 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import java.io.File
 import java.util.concurrent.TimeUnit
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -109,13 +113,39 @@ private fun BlocksScreen(
     val store = remember(context) { MusicStore(context) }
     val local = remember(context) { LocalMusic(context) }
     val preferences = remember(context) { context.getSharedPreferences("appearance", Context.MODE_PRIVATE) }
-    var reduceMotion by remember { mutableStateOf(preferences.getBoolean("reduce-motion", false)) }
-    fun setReduceMotion(value: Boolean) {
-        reduceMotion = value
-        preferences.edit().putBoolean("reduce-motion", value).apply()
+    val studio = remember(context) { runCatching { BlockAppearance.bundled(context.assets) }.getOrDefault(BlockAppearance()) }
+    var appearance by remember(preferences) {
+        mutableStateOf(AppearancePreferences(
+            ColorMode.entries.firstOrNull { it.name == preferences.getString("color-mode", null) } ?: ColorMode.System,
+            preferences.getBoolean("reduce-motion", false), preferences.getBoolean("cover-accents", true),
+        ))
+    }
+    fun setAppearance(value: AppearancePreferences) {
+        appearance = value
+        preferences.edit().putString("color-mode", value.colorMode.name)
+            .putBoolean("reduce-motion", value.reduceMotion).putBoolean("cover-accents", value.coverAccents).apply()
     }
     val scope = rememberCoroutineScope()
     val messages = remember { SnackbarHostState() }
+    val transfers = remember(context) { TransferStore(context) }
+    var unmetered by remember(transfers) { mutableStateOf(transfers.unmeteredOnly()) }
+    var networkBusy by remember { mutableStateOf(false) }
+    fun setUnmetered(value: Boolean) {
+        if (networkBusy) return
+        networkBusy = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { transfers.setUnmeteredOnly(value) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                launch { messages.showSnackbar("Couldn’t update download preferences.") }
+            } finally {
+                unmetered = transfers.unmeteredOnly()
+                networkBusy = false
+            }
+        }
+    }
     val blocks = remember(context) {
         val oldChoices = context.getSharedPreferences("block-looks", Context.MODE_PRIVATE)
         BlockLibrary(File(context.filesDir, "blocks")) { oldChoices.getString(it.key, null) }
@@ -195,12 +225,27 @@ private fun BlocksScreen(
     var scanning by remember { mutableStateOf(false) }
     var section by rememberSaveable { mutableStateOf(Section.Home) }
     var previousSection by rememberSaveable { mutableStateOf(Section.Home) }
+    var addOnsReturn by rememberSaveable { mutableStateOf(Section.Home) }
+    var settingsReturn by rememberSaveable { mutableStateOf(Section.Home) }
+    val screenState = rememberSaveableStateHolder()
+    fun openSettings() {
+        settingsReturn = section
+        section = Section.Settings
+    }
+    fun openAddOns() {
+        addOnsReturn = section
+        section = Section.Blocks
+    }
     fun openPlayer() {
         previousSection = section
         section = Section.Player
     }
     BackHandler(enabled = section in setOf(Section.Player, Section.Blocks, Section.Settings)) {
-        section = if (section == Section.Player) previousSection else Section.Home
+        section = when (section) {
+            Section.Player -> previousSection
+            Section.Blocks -> addOnsReturn
+            else -> settingsReturn
+        }
     }
     var queue by remember(player) { mutableStateOf(player?.snapshot() ?: QueueSnapshot()) }
     var isPlaying by remember(player) { mutableStateOf(player?.playWhenReady == true) }
@@ -263,7 +308,7 @@ private fun BlocksScreen(
     }
     LaunchedEffect(store) {
         libraries = withContext(Dispatchers.IO) {
-            runCatching { TransferStore(context).recover() }
+            runCatching { transfers.recover() }
             store.libraries()
         }
         libraryLoaded = true
@@ -296,14 +341,14 @@ private fun BlocksScreen(
     val saveBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) runBackup("Couldn’t save your backup.") {
             val folders = libraries
-            val motion = reduceMotion
+            val preferencesSnapshot = appearance
             queueBackupRequest(Bundle().apply { putBoolean("checkpoint", true) })
             withContext(Dispatchers.IO) {
                 val installed = blocks.list().mapNotNull { entry ->
                     entry.block?.let { SavedModule(it.id, it.fingerprint, it.version, entry.selected) }
                 }
-                val backup = LibraryBackup(folders, CollectionStore(context).use { it.backup() }, motion,
-                    installed, blocks.lyricsOrder(), QueueStore(context).backup())
+                val backup = LibraryBackup(folders, CollectionStore(context).use { it.backup() }, preferencesSnapshot.reduceMotion,
+                    installed, blocks.lyricsOrder(), QueueStore(context).backup(), preferencesSnapshot)
                 check(uri.scheme == "content")
                 checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use(backup::write)
             }
@@ -347,7 +392,7 @@ private fun BlocksScreen(
             }
             libraries = updated
             collectionRevision += 1
-            setReduceMotion(backup.reduceMotion)
+            setAppearance(backup.appearance ?: appearance.copy(reduceMotion = backup.reduceMotion))
             var skippedQueues = backup.queues.size - restoredQueues.size
             if (restoredQueues.isNotEmpty()) {
                 val token = QueueRestoreRequests.stage(restoredQueues)
@@ -577,16 +622,50 @@ private fun BlocksScreen(
         }, ContextCompat.getMainExecutor(context))
     }
 
-    fun choice(choice: BlockChoice) = packages.firstOrNull { choice in it.selected }?.block
-    val theme = choice(BlockChoice.Theme)?.theme ?: BlockTheme(emptyMap())
+    val selectedLooks = remember(packages) {
+        packages.flatMap { entry -> entry.selected.mapNotNull { part -> entry.block?.let { part to it } } }.toMap()
+    }
+    fun look(choice: BlockChoice) = selectedLooks[choice]?.appearance ?: studio
+    val protected = section == Section.Blocks || section == Section.Settings
+    val authorTheme = selectedLooks[BlockChoice.Theme]?.appearance?.theme
+    val light = when (appearance.colorMode) {
+        ColorMode.System -> !isSystemInDarkTheme()
+        ColorMode.Light -> true
+        ColorMode.Dark -> false
+    }
+    val tint = rememberCoverTint(current.takeIf { appearance.coverAccents && !protected && authorTheme == null })
+    val activeTheme = remember(studio, authorTheme, protected) {
+        authorTheme.takeUnless { protected } ?: studio.theme ?: BlockTheme(emptyMap())
+    }
+    val colors = remember(activeTheme, light, tint) {
+        activeTheme.scheme(light).withCoverTint(tint)
+    }
+    val typography = remember(activeTheme.tokens) { activeTheme.tokens.typography() }
+    val shapes = remember(activeTheme.tokens) { activeTheme.tokens.shapes() }
+    SideEffect {
+        (activity as? android.app.Activity)?.window?.let { window ->
+            val lightBars = colors.background.luminance() > 0.5f
+            WindowCompat.getInsetsController(window, window.decorView).apply {
+                isAppearanceLightStatusBars = lightBars
+                isAppearanceLightNavigationBars = lightBars
+            }
+        }
+    }
     val upcoming = remember(player, queue.entries, queue.index, queue.shuffle, queue.repeat) {
         player?.currentTimeline?.let { upcomingTracks(it, queue) }.orEmpty()
     }
     val next = player?.takeIf { it.hasNextMediaItem() }?.let { { it.seekToNextMediaItem() } }
-    val homeLook = choice(BlockChoice.Home)?.home
-    val playerLook = choice(BlockChoice.Player)?.player
-    val miniLook = choice(BlockChoice.MiniPlayer)?.miniPlayer
-    MaterialTheme(colorScheme = if (section == Section.Blocks || section == Section.Settings) BlockTheme(emptyMap()).scheme() else theme.scheme()) {
+    val homeLook = look(BlockChoice.Home).home
+    val playerLook = look(BlockChoice.Player).player
+    val miniLook = if (protected) studio.miniPlayer else look(BlockChoice.MiniPlayer).miniPlayer
+    val page = when (section) {
+        Section.Library -> BlockChoice.Library
+        Section.Queue -> BlockChoice.Queue
+        Section.Downloads -> BlockChoice.Downloads
+        else -> null
+    }?.let { look(it).pages[it] }
+    val style = page?.style ?: PageStyle.Compact
+    MaterialTheme(colorScheme = colors, typography = typography, shapes = shapes) {
         restorePending?.let { candidate ->
             AlertDialog(
                 onDismissRequest = { restorePending = null },
@@ -613,11 +692,12 @@ private fun BlocksScreen(
             navigate = { section = it },
             mini = {
                 if (current != null && section != Section.Player) {
-                    MiniPlayer(current, miniLook.takeUnless { section == Section.Blocks || section == Section.Settings },
+                    MiniPlayer(current, miniLook,
                         isPlaying, open = ::openPlayer, playPause = ::playPause, next = next)
                 }
             },
             hasTrack = current != null,
+            navigation = if (protected) studio.navigation else look(BlockChoice.Navigation).navigation,
             playbackPane = {
                 current?.let { track ->
                     PlaybackPane(track, player != null, isPlaying, upcoming, miniLook,
@@ -627,34 +707,34 @@ private fun BlocksScreen(
             },
         ) { hasPlaybackPane ->
             Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-                if (section == Section.Player) {
-                    TextButton(onClick = { section = previousSection }) { Text("Back") }
-                } else if (section == Section.Home) {
-                    FlowRow(Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.Center) {
-                        Text(section.title, style = MaterialTheme.typography.headlineLarge,
-                            modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() })
-                        TextButton(onClick = { section = Section.Blocks }) { Text("Add-ons") }
-                        TextButton(onClick = { section = Section.Settings }) { Text("Settings") }
-                    }
-                } else {
-                    Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(section.title, style = MaterialTheme.typography.headlineLarge,
+                if (section != Section.Settings) {
+                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (section == Section.Player || section == Section.Blocks) {
+                            StudioIconButton("Back", StudioSymbol.Back, {
+                                section = if (section == Section.Player) previousSection else addOnsReturn
+                            })
+                        }
+                        Text(page?.heading ?: section.title, style = if (section == Section.Player)
+                            MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineLarge,
                             modifier = Modifier.weight(1f).semantics { heading() })
-                        if (section == Section.Settings) TextButton(onClick = { section = Section.Home }) { Text("Back") }
-                        if (section == Section.Blocks) TextButton(onClick = { section = Section.Home }) { Text("Back") }
+                        if (section != Section.Blocks && section != Section.Player) {
+                            if (section == Section.Home) StudioIconButton("Add-ons", StudioSymbol.Modules, ::openAddOns)
+                            StudioIconButton("Settings", StudioSymbol.Settings, ::openSettings)
+                        }
                     }
                 }
                 if (connectionError) Text("Playback service unavailable. Reopen Blocks to reconnect.", color = MaterialTheme.colorScheme.error)
-                when (section) {
+                screenState.SaveableStateProvider(section.name) { when (section) {
                     Section.Home -> if (homeLook == null) {
                         HomeScreen(songs, if (hasPlaybackPane) null else current, collection.recent, player != null, ::openPlayer,
                             openLibrary = { section = Section.Library }, play = ::playFrom)
                     } else {
-                        RenderLook(homeLook, songs, collection.recent, current, ::playFrom)
+                        RenderLook(homeLook, if (hasPlaybackPane) null else current,
+                            home = HomeLookData(songs, collection.recent, collection.favorites, player != null, ::openPlayer,
+                                { section = Section.Library }, ::playFrom))
                     }
                     Section.Blocks -> BlocksManager(
-                        packages, staged, packageBusy || backupBusy, choose = { chooseBlock.launch(arrayOf("*/*")) },
+                        packages, studio, staged, packageBusy || backupBusy, choose = { chooseBlock.launch(arrayOf("*/*")) },
                         download = { link -> stagePackage { blocks.stageFromLink(link) } },
                         install = {
                             staged?.let { candidate ->
@@ -670,7 +750,7 @@ private fun BlocksScreen(
                         moveLyricsEarlier = { source -> updatePackages { blocks.moveLyricsEarlier(source) } },
                     )
                     Section.Library -> LibraryScreen(
-                        songs, scanning || backupBusy, libraryLoaded, player != null,
+                        songs, scanning || backupBusy, libraryLoaded, player != null, style,
                         openFolder = { picker.launch(null) }, refresh = { refreshFolders() }, hasFolders = libraries.isNotEmpty(),
                         openFile = { openFile.launch(arrayOf("audio/*", "application/octet-stream")) },
                         playFrom = ::playFrom, addTrack = ::addTrack,
@@ -699,23 +779,35 @@ private fun BlocksScreen(
                             current, player, isPlaying, readPosition, duration, queue.shuffle, queue.repeat, ::playPause,
                             playerLook, extras, current.key in collection.favorites, { setFavorite(current) },
                             share = { shareTrack(current) }.takeIf { Uri.parse(current.uri).scheme == "content" },
-                            lookupLyrics = blocks::findModuleLyrics, reduceMotion = reduceMotion,
+                            lookupLyrics = blocks::findModuleLyrics, reduceMotion = appearance.reduceMotion,
+                            coverMotion = activeTheme.tokens.coverMotion,
+                            openQueue = { section = Section.Queue },
                         )
                     }
                     Section.Queue -> QueueScreen(
-                        queue, catalog, player != null, extras.getBoolean("blocks.queue.undo"),
+                        queue, catalog, player != null, extras.getBoolean("blocks.queue.undo"), style,
                         edit = { action, id, name, offset, selected -> editQueue(action, id, name, offset, selected) },
                         moveTo = { id, target -> editQueue(QueueAction.MoveTo, id, "", 0, target = target) },
                         savePlaylist = ::savePlaylist,
                     )
                     Section.Settings -> SettingsScreen(
-                        reduceMotion, ::setReduceMotion, libraries, scanning, libraryLoaded, backupBusy, !packageBusy,
+                        appearance, ::setAppearance, packages, selectedLooks, packageBusy || backupBusy,
+                        selectLook = { part, id -> updatePackages { blocks.select(part, id) } },
+                        resetLooks = { updatePackages { blocks.restoreDefault() } }, openAddOns = ::openAddOns,
+                        folders = libraries, scanning = scanning, libraryReady = libraryLoaded, backupBusy = backupBusy,
+                        unmetered = unmetered, networkBusy = networkBusy, setUnmetered = ::setUnmetered,
                         addFolder = { picker.launch(null) }, rescan = { refreshFolders(onlyRoot = it) },
                         remove = ::removeFolder, export = { saveBackup.launch("Blocks-backup.json") },
                         import = { openBackup.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) },
+                        openDownloads = { section = Section.Downloads },
+                        playback = {
+                            if (player == null) Text("Playback is unavailable.")
+                            else PlaybackControls(player, extras)
+                        },
+                        close = { section = settingsReturn },
                     )
-                    Section.Downloads -> DownloadsScreen(player != null, messages) { playFrom(listOf(it), 0) }
-                }
+                    Section.Downloads -> DownloadsScreen(player != null, messages, style) { playFrom(listOf(it), 0) }
+                } }
             }
         }
     }

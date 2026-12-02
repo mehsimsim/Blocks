@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "contract": "0.1.0",
+  "id": "app.blocks.studio",
+  "name": "Blocks Studio",
+  "author": "Blocks",
+  "version": "1.0.0",
+  "parts": {
+    "look": {
+      "pages": {
+        "home": "look/home.json",
+        "player": "look/player.json",
+        "mini-player": "look/mini-player.json",
+        "library": "look/library.json",
+        "queue": "look/queue.json",
+        "downloads": "look/downloads.json",
+        "navigation": "look/navigation.json"
+      }
+    },
+    "theme": { "entry": "theme.json" }
+  }
+}

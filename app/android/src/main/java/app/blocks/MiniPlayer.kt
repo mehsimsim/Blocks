@@ -3,10 +3,8 @@ package app.blocks
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,12 +25,12 @@ internal fun MiniPlayer(
     interactive: Boolean = true,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-        .clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
-        val supportsNext = maxWidth >= 300.dp && LocalDensity.current.fontScale <= 1.3f
+        .clip(MaterialTheme.shapes.large).background(MaterialTheme.colorScheme.surfaceVariant)) {
+        val supportsNext = maxWidth >= 280.dp && LocalDensity.current.fontScale <= 1.4f
         val pieces = look?.pieces ?: defaultPieces
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically,
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TrackArtwork(song, Modifier.size(42.dp), 128)
+            TrackArtwork(song, Modifier.size(44.dp), 128)
             for (piece in pieces) when (piece) {
                 MiniPlayerPiece.TrackDetails, MiniPlayerPiece.TrackTitle -> {
                     val modifier = Modifier.weight(1f).heightIn(min = 48.dp)
@@ -44,11 +42,10 @@ internal fun MiniPlayer(
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                MiniPlayerPiece.PlayPause -> TextButton(onClick = playPause, enabled = interactive, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(if (playing) "Pause" else "Play", maxLines = 1)
-                }
+                MiniPlayerPiece.PlayPause -> StudioIconButton(if (playing) "Pause" else "Play",
+                    if (playing) StudioSymbol.Pause else StudioSymbol.Play, playPause, enabled = interactive, filled = true)
                 MiniPlayerPiece.Next -> if (supportsNext && next != null) {
-                    TextButton(onClick = next, enabled = interactive, modifier = Modifier.heightIn(min = 48.dp)) { Text("Next", maxLines = 1) }
+                    StudioIconButton("Next track", StudioSymbol.Next, next, enabled = interactive)
                 }
             }
         }

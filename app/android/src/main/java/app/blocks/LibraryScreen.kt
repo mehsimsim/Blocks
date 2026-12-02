@@ -32,6 +32,7 @@ internal fun LibraryScreen(
     scanning: Boolean,
     libraryLoaded: Boolean,
     connected: Boolean,
+    pageStyle: PageStyle,
     openFolder: () -> Unit,
     openFile: () -> Unit,
     refresh: () -> Unit,
@@ -121,10 +122,11 @@ internal fun LibraryScreen(
     }, Modifier.padding(top = 12.dp))
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val showGroups = grouped && group == null
-        val tiles = showGroups && maxWidth >= 520.dp && LocalDensity.current.fontScale <= 1.4f
+        val tiles = showGroups && pageStyle != PageStyle.Compact && LocalDensity.current.fontScale <= 1.4f &&
+            maxWidth >= if (pageStyle == PageStyle.Gallery) 275.dp else 520.dp
         val names = remember(groups) { groups.keys.sortedBy(String::lowercase) }
         LazyVerticalGrid(
-            if (tiles) GridCells.Adaptive(155.dp) else GridCells.Fixed(1),
+            if (tiles) GridCells.Adaptive(130.dp) else GridCells.Fixed(1),
             contentPadding = PaddingValues(bottom = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(if (tiles) 12.dp else 0.dp),
@@ -155,10 +157,15 @@ internal fun LibraryScreen(
                     ListItem(
                         headlineContent = { Text(song.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         supportingContent = { Text(song.description(), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingContent = if (pageStyle == PageStyle.Gallery) {
+                            { TrackArtwork(song, Modifier.size(44.dp), 128) }
+                        } else null,
                         trailingContent = {
                             TrackMenu(connected, song.key in favorites, { favorite(song) }, { share(song) }) { next -> addTrack(song, next) }
                         },
-                        modifier = Modifier.clickable(enabled = connected, role = Role.Button) { playFrom(tracks, index) },
+                        colors = pageItemColors(pageStyle),
+                        modifier = Modifier.pageItem(pageStyle)
+                            .clickable(enabled = connected, role = Role.Button) { playFrom(tracks, index) },
                     )
                 }
             }

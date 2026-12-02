@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "colors": {
+    "background": "#131419",
+    "surface": "#1C1E25",
+    "raised": "#272A32",
+    "accentSurface": "#42303B",
+    "accent": "#F7BCA6",
+    "onAccent": "#2A1613",
+    "text": "#FCF4ED",
+    "muted": "#C9C1C7"
+  },
+  "tokens": { "typeScale": 1.0, "cornerRadiusDp": 22, "coverMotion": 0.024 },
+  "lightColors": {
+    "background": "#FFF7F1",
+    "surface": "#F8EBE7",
+    "raised": "#EDDFDC",
+    "accentSurface": "#EBCDC6",
+    "accent": "#873944",
+    "onAccent": "#FFFAF7",
+    "text": "#2A1D25",
+    "muted": "#584750"
+  }
+}

@@ -7,7 +7,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -22,20 +21,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 
-internal enum class Section(val title: String, val symbol: String = "") {
-    Home("Home", "⌂"),
-    Library("Library", "♫"),
-    Queue("Queue", "≡"),
-    Downloads("Downloads", "↓"),
+internal enum class Section(val title: String, val symbol: StudioSymbol? = null) {
+    Home("Home", StudioSymbol.Home),
+    Library("Library", StudioSymbol.Library),
+    Queue("Queue", StudioSymbol.Queue),
+    Downloads("Downloads", StudioSymbol.Downloads),
     Player("Now Playing"),
     Blocks("Add-ons"),
     Settings("Settings"),
@@ -51,10 +50,14 @@ internal fun AdaptiveShell(
     navigate: (Section) -> Unit,
     mini: @Composable () -> Unit,
     hasTrack: Boolean,
+    navigation: NavigationLook?,
     playbackPane: @Composable () -> Unit,
     content: @Composable (Boolean) -> Unit,
 ) {
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val tabs = navigation?.tabs?.mapNotNull { name -> mainSections.firstOrNull { it.name.lowercase() == name } }
+        ?: mainSections
+    val showIcons = navigation?.showIcons != false
     BoxWithConstraints(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
         .safeDrawingPadding().imePadding()) {
         val useRail = maxWidth >= 600.dp && maxHeight >= 280.dp
@@ -70,8 +73,8 @@ internal fun AdaptiveShell(
                     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
                         mini()
                         Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 8.dp, vertical = 4.dp)) {
-                            for (item in mainSections) {
-                                NavigationLabel(item, item == selected, Modifier.weight(1f)) { navigate(item) }
+                            for (item in tabs) {
+                                NavigationLabel(item, item == selected, showIcons, Modifier.weight(1f)) { navigate(item) }
                             }
                         }
                     }
@@ -84,8 +87,8 @@ internal fun AdaptiveShell(
                         Modifier.width(104.dp).fillMaxHeight().padding(horizontal = 6.dp).selectableGroup(),
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        for (item in mainSections) {
-                            NavigationLabel(item, item == selected, Modifier.fillMaxWidth()) { navigate(item) }
+                        for (item in tabs) {
+                            NavigationLabel(item, item == selected, showIcons, Modifier.fillMaxWidth()) { navigate(item) }
                         }
                     }
                     VerticalDivider(Modifier.fillMaxHeight())
@@ -112,19 +115,18 @@ internal fun AdaptiveShell(
 }
 
 @Composable
-private fun NavigationLabel(section: Section, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun NavigationLabel(section: Section, selected: Boolean, showIcons: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Column(
-        modifier.heightIn(min = 54.dp).clip(RoundedCornerShape(14.dp))
+        modifier.heightIn(min = 54.dp).clip(MaterialTheme.shapes.medium)
             .background(if (selected) colors.secondaryContainer else colors.background)
             .selectable(selected, role = Role.Tab, onClick = onClick).padding(horizontal = 2.dp, vertical = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
     ) {
         val color = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant
-        Text(section.symbol, color = color, style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.clearAndSetSemantics {})
-        Text(section.title, color = color, style = MaterialTheme.typography.labelSmall)
+        if (showIcons) section.symbol?.let { StudioIcon(it, color = color) }
+        Text(section.title, color = color, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
     }
 }
 

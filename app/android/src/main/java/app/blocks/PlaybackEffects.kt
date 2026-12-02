@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.Equalizer
 import android.os.Bundle
+import androidx.media3.common.PlaybackParameters
 
 internal enum class GainMode(val label: String) {
     Off("Off"), Track("Track"), Album("Album"),
@@ -18,6 +19,18 @@ internal class PlaybackEffects(context: Context) {
     private var preset = prefs.getInt("preset", -1)
     private var sessionId = 0
     private var equalizer: Equalizer? = null
+
+    fun tuning(): PlaybackParameters {
+        if (bypass) return PlaybackParameters.DEFAULT
+        val speed = prefs.getFloat("speed", 1f).takeIf { it in 0.5f..2f } ?: 1f
+        val pitch = prefs.getFloat("pitch", 1f).takeIf { it in 0.707f..1.415f } ?: 1f
+        return PlaybackParameters(speed, pitch)
+    }
+
+    fun rememberTuning(tuning: PlaybackParameters) {
+        if (bypass || tuning.speed !in 0.5f..2f || tuning.pitch !in 0.707f..1.415f) return
+        prefs.edit().putFloat("speed", tuning.speed).putFloat("pitch", tuning.pitch).apply()
+    }
 
     fun attach(id: Int) {
         if (id == sessionId) return

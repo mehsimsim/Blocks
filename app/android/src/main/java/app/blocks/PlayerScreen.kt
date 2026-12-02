@@ -6,18 +6,14 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -35,6 +31,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlin.math.log2
 import kotlin.math.pow
@@ -59,6 +57,8 @@ internal fun PlayerScreen(
     share: (() -> Unit)?,
     lookupLyrics: suspend (Song) -> ModuleLyrics?,
     reduceMotion: Boolean,
+    coverMotion: Float,
+    openQueue: () -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
     var inspecting by rememberSaveable { mutableStateOf(false) }
@@ -175,16 +175,14 @@ internal fun PlayerScreen(
     }
     val transport: @Composable () -> Unit = {
         Column {
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                TextButton(onClick = { player?.seekToPrevious() }, modifier = Modifier.align(Alignment.CenterVertically)) {
-                    Text("Previous")
-                }
-                Button(onClick = playPause, modifier = Modifier.heightIn(min = 54.dp).align(Alignment.CenterVertically)) {
-                    Text(if (playing) "Pause" else "Play")
-                }
-                TextButton(onClick = { player?.seekToNext() }, modifier = Modifier.align(Alignment.CenterVertically)) {
-                    Text("Next")
-                }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically) {
+                StudioIconButton("Previous track", StudioSymbol.Previous, { player?.seekToPrevious() },
+                    enabled = player?.isCommandAvailable(Player.COMMAND_SEEK_TO_PREVIOUS) == true)
+                StudioIconButton(if (playing) "Pause" else "Play", if (playing) StudioSymbol.Pause else StudioSymbol.Play,
+                    playPause, Modifier.size(66.dp), enabled = player != null, filled = true)
+                StudioIconButton("Next track", StudioSymbol.Next, { player?.seekToNext() },
+                    enabled = player?.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT) == true)
             }
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(shuffle, onClick = { player?.shuffleModeEnabled = !shuffle }, label = { Text("Shuffle") })
@@ -203,15 +201,25 @@ internal fun PlayerScreen(
         }
     }
     val lyricsButton: @Composable () -> Unit = {
-        TextButton(onClick = { showingLyrics = true }) { Text("Lyrics") }
+        TextButton(onClick = { showingLyrics = true }) {
+            StudioIcon(StudioSymbol.Lyrics, Modifier.size(16.dp), MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(7.dp))
+            Text("Lyrics")
+        }
     }
+    val queueButton: @Composable () -> Unit = { TextButton(onClick = openQueue) { Text("Up Next") } }
     if (look != null) {
-        RenderLook(look, emptyList(), emptyList(), song, { _, _ -> }) { piece ->
+        RenderLook(look, song, playerCover = {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                PlaybackArtwork(song, if (playing && !reduceMotion) coverMotion else 0f, 430.dp)
+            }
+        }) { piece ->
             when (piece) {
                 "track-title" -> trackTitle()
                 "transport" -> transport()
                 "progress" -> progress()
                 "lyrics" -> lyricsButton()
+                "up-next" -> queueButton()
                 else -> Unit
             }
         }
@@ -226,26 +234,26 @@ internal fun PlayerScreen(
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(30.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.weight(0.9f), contentAlignment = Alignment.Center) {
-                                PlaybackArtwork(song, playing && !reduceMotion, coverSize)
+                                    PlaybackArtwork(song, if (playing && !reduceMotion) coverMotion else 0f, coverSize)
                             }
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 trackTitle()
                                 progress()
                                 transport()
-                                lyricsButton()
+                                Row { lyricsButton(); queueButton() }
                             }
                         }
                     }
                 } else {
                     item(key = "artwork", contentType = "artwork") {
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            PlaybackArtwork(song, playing && !reduceMotion, coverSize)
+                            PlaybackArtwork(song, if (playing && !reduceMotion) coverMotion else 0f, coverSize)
                         }
                     }
                     item(key = "title") { trackTitle() }
                     item(key = "progress") { progress() }
                     item(key = "transport") { transport() }
-                    item(key = "lyrics") { lyricsButton() }
+                    item(key = "listening-tools") { Row { lyricsButton(); queueButton() } }
                 }
             }
         }
@@ -253,28 +261,58 @@ internal fun PlayerScreen(
 }
 
 @Composable
-private fun PlaybackArtwork(song: Song, motion: Boolean, maxWidth: androidx.compose.ui.unit.Dp) {
-    val animate = motion && ValueAnimator.areAnimatorsEnabled()
+private fun PlaybackArtwork(song: Song, motion: Float, maxWidth: androidx.compose.ui.unit.Dp) {
+    val animate = motion > 0f && ValueAnimator.areAnimatorsEnabled()
     val layer = if (animate) {
-        val transition = rememberInfiniteTransition(label = "Artwork")
-        val scale = transition.animateFloat(0.968f, 0.994f,
-            infiniteRepeatable(tween(2800), RepeatMode.Reverse), label = "Artwork breathing")
+        val scale = remember { Animatable(1f) }
+        LaunchedEffect(motion) {
+            while (isActive) {
+                scale.animateTo(1f - motion, spring(dampingRatio = 1f, stiffness = 11f, visibilityThreshold = 0.001f))
+                delay(700)
+                scale.animateTo(1f, spring(dampingRatio = 1f, stiffness = 11f, visibilityThreshold = 0.001f))
+                delay(700)
+            }
+        }
         Modifier.graphicsLayer {
             scaleX = scale.value
             scaleY = scale.value
         }
     } else Modifier
     TrackArtwork(song, Modifier.widthIn(max = maxWidth).fillMaxWidth().aspectRatio(1f)
-        .then(layer).clip(RoundedCornerShape(24.dp)), 960)
+        .then(layer).clip(MaterialTheme.shapes.large), 960)
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PlaybackOptions(player: MediaController, extras: Bundle, close: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("Playback options") },
+        text = { PlaybackControls(player, extras, onTimerChanged = close) },
+        confirmButton = { TextButton(onClick = close) { Text("Done") } },
+    )
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PlaybackControls(
+    player: MediaController, extras: Bundle, onTimerChanged: () -> Unit = {},
+) {
     var rate by remember(player) { mutableFloatStateOf(player.playbackParameters.speed) }
     var pitch by remember(player) {
         mutableIntStateOf((12 * log2(player.playbackParameters.pitch)).roundToInt().coerceIn(-6, 6))
+    }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                rate = playbackParameters.speed
+                pitch = (12 * log2(playbackParameters.pitch)).roundToInt().coerceIn(-6, 6)
+            }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
     }
     val bypass = extras.getBoolean("blocks.effects.bypass")
     val presets = extras.getStringArrayList("blocks.effects.presets").orEmpty()
@@ -292,93 +330,91 @@ private fun PlaybackOptions(player: MediaController, extras: Bundle, close: () -
     }
     val deadline = extras.getLong("blocks.timer.deadline")
     val tracks = extras.getInt("blocks.timer.tracks")
+    var now by remember(deadline) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(deadline) {
+        while (deadline > now) {
+            delay(15_000)
+            now = SystemClock.elapsedRealtime()
+        }
+    }
     fun timer(minutes: Int = 0, tracks: Int = 0) {
         player.sendCustomCommand(timerCommand, Bundle().apply {
             putInt("minutes", minutes)
             putInt("tracks", tracks)
         })
-        close()
+        onTimerChanged()
     }
-    AlertDialog(
-        onDismissRequest = close,
-        title = { Text("Playback options") },
-        text = {
-            LazyColumn {
-                item {
-                    Text("Speed")
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for (speed in listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)) {
-                            FilterChip(rate == speed, onClick = { tune(speed = speed) },
-                                label = { Text("${speed}×") },
-                                enabled = tuningEnabled)
-                        }
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Speed")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (speed in listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)) {
+                FilterChip(rate == speed, onClick = { tune(speed = speed) },
+                    label = { Text("${speed}×") },
+                    enabled = tuningEnabled)
+            }
+        }
+        Text("Pitch · $pitch semitones")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = { tune(semitones = pitch - 1) }, enabled = tuningEnabled && pitch > -6) {
+                Text("Lower")
+            }
+            TextButton(onClick = { tune(semitones = pitch + 1) }, enabled = tuningEnabled && pitch < 6) {
+                Text("Raise")
+            }
+            TextButton(onClick = { tune(semitones = 0) }, enabled = tuningEnabled && pitch != 0) {
+                Text("Reset pitch")
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        FilterChip(bypass, onClick = {
+            effect { putBoolean("bypass", !bypass) }
+            if (!bypass) {
+                rate = 1f
+                pitch = 0
+            }
+        }, label = { Text("Bypass app effects") })
+        Text("ReplayGain")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (mode in GainMode.entries) {
+                FilterChip((gainMode ?: GainMode.Off.name) == mode.name,
+                    onClick = { effect { putString("gain", mode.name) } },
+                    label = { Text(mode.label) }, enabled = !bypass)
+            }
+        }
+        if (presets.isNotEmpty()) {
+            Box {
+                TextButton(onClick = { choosingPreset = true }, enabled = !bypass) {
+                    Text("Equalizer · ${presets.getOrNull(preset) ?: "Off"}")
+                }
+                DropdownMenu(choosingPreset, { choosingPreset = false }) {
+                    DropdownMenuItem(text = { Text("Off") }, onClick = {
+                        choosingPreset = false
+                        effect { putInt("preset", -1) }
+                    })
+                    presets.forEachIndexed { index, name ->
+                        DropdownMenuItem(text = { Text(name) }, onClick = {
+                            choosingPreset = false
+                            effect { putInt("preset", index) }
+                        })
                     }
-                    Text("Pitch · $pitch semitones")
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(onClick = { tune(semitones = pitch - 1) }, enabled = tuningEnabled && pitch > -6) {
-                            Text("Lower")
-                        }
-                        TextButton(onClick = { tune(semitones = pitch + 1) }, enabled = tuningEnabled && pitch < 6) {
-                            Text("Raise")
-                        }
-                        TextButton(onClick = { tune(semitones = 0) }, enabled = tuningEnabled && pitch != 0) {
-                            Text("Reset pitch")
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    FilterChip(bypass, onClick = {
-                        effect { putBoolean("bypass", !bypass) }
-                        if (!bypass) {
-                            rate = 1f
-                            pitch = 0
-                        }
-                    }, label = { Text("Bypass app effects") })
-                    Text("ReplayGain")
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for (mode in GainMode.entries) {
-                            FilterChip((gainMode ?: GainMode.Off.name) == mode.name,
-                                onClick = { effect { putString("gain", mode.name) } },
-                                label = { Text(mode.label) }, enabled = !bypass)
-                        }
-                    }
-                    if (presets.isNotEmpty()) {
-                        Box {
-                            TextButton(onClick = { choosingPreset = true }, enabled = !bypass) {
-                                Text("Equalizer · ${presets.getOrNull(preset) ?: "Off"}")
-                            }
-                            DropdownMenu(choosingPreset, { choosingPreset = false }) {
-                                DropdownMenuItem(text = { Text("Off") }, onClick = {
-                                    choosingPreset = false
-                                    effect { putInt("preset", -1) }
-                                })
-                                presets.forEachIndexed { index, name ->
-                                    DropdownMenuItem(text = { Text(name) }, onClick = {
-                                        choosingPreset = false
-                                        effect { putInt("preset", index) }
-                                    })
-                                }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    Text("Sleep timer")
-                    if (deadline > 0) Text("About ${((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0) + 59_999) / 60_000} minutes left")
-                    if (tracks > 0) Text("$tracks tracks left")
-                    Row {
-                        TextButton(onClick = { timer(minutes = 15) }) { Text("15 min") }
-                        TextButton(onClick = { timer(minutes = 30) }) { Text("30 min") }
-                        TextButton(onClick = { timer(minutes = 60) }) { Text("60 min") }
-                    }
-                    Row {
-                        TextButton(onClick = { timer(tracks = 1) }) { Text("End of track") }
-                        TextButton(onClick = { timer(tracks = 3) }) { Text("After 3 tracks") }
-                    }
-                    if (deadline > 0 || tracks > 0) TextButton(onClick = { timer() }) { Text("Cancel timer") }
                 }
             }
-        },
-        confirmButton = { TextButton(onClick = close) { Text("Done") } },
-    )
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("Sleep timer")
+        if (deadline > now) Text("About ${(deadline - now + 59_999) / 60_000} minutes left")
+        if (tracks > 0) Text("$tracks tracks left")
+        Row {
+            TextButton(onClick = { timer(minutes = 15) }) { Text("15 min") }
+            TextButton(onClick = { timer(minutes = 30) }) { Text("30 min") }
+            TextButton(onClick = { timer(minutes = 60) }) { Text("60 min") }
+        }
+        Row {
+            TextButton(onClick = { timer(tracks = 1) }) { Text("End of track") }
+            TextButton(onClick = { timer(tracks = 3) }) { Text("After 3 tracks") }
+        }
+        if (deadline > 0 || tracks > 0) TextButton(onClick = { timer() }) { Text("Cancel timer") }
+    }
 }
 
 @Composable

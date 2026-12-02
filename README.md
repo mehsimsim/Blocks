@@ -20,7 +20,7 @@ The Android layout uses bottom tabs on phones and a navigation rail in wider win
 
 Add the **Blocks playback** tile from Android’s Quick Settings editor to play or pause the current track from the notification shade.
 
-**Home → Settings** manages music folders, reduced motion, and a versioned JSON backup. Backups store the folder index, saved queues and play positions, playlists, favorites, listening history, and compatible add-on selections and offline lyrics priority. Add your music folders before restoring. Restored queues use authorized library tracks and are added beside existing queues. Audio files, account secrets, add-on packages, and their permissions stay outside the backup.
+Open **Settings** from the app header to manage appearance, playback, music folders, download networks, and backups. **Appearance** lets you change light or dark mode, cover accents, motion, and the look used on each surface. Backups store appearance preferences, the folder index, saved queues and play positions, playlists, favorites, listening history, and compatible add-on selections and offline lyrics priority. Add your music folders before restoring. Restored queues use authorized library tracks and are added beside existing queues. Audio files, account secrets, add-on packages, and their permissions stay outside the backup.
 
 **Downloads → Add download** accepts direct HTTPS audio links with a supported filename extension. The Android background queue supports pause, resume, and retry. Blocks resumes when the server provides a matching strong ETag and a valid byte range. It can restart from the beginning when the server sends a full response. Completed tracks play offline from Downloads and can be saved to another folder.
 
@@ -39,7 +39,7 @@ Keep using the same signing key across releases. With all four secrets unset, th
 
 ## Add-ons
 
-Open **Home → Add-ons** to install a signed package from a file or HTTPS link, choose an independent Home, player, mini-player, or theme, and restore the default appearance. Verified updates retain one prior release for offline recovery. The guide includes a package you can create with the SDK packer and describes future source, metadata, and download endpoints. [Module author guide](docs/module-author-guide.md)
+Open **Home → Add-ons** to install a signed package from a file or HTTPS link. **Blocks Studio** is the bundled appearance. Choose an independent theme, Home, Now Playing, mini-player, Library, Queue, Downloads, or navigation look in **Settings → Appearance**. Verified updates retain one prior release for offline recovery. [Module author guide](docs/module-author-guide.md)
 
 ## Audio
 

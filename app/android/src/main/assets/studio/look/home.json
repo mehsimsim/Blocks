@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "root": {
+    "type": "column",
+    "key": "home",
+    "children": [
+      { "type": "now-playing", "key": "featured" },
+      { "type": "library-empty", "key": "empty" },
+      { "type": "music-shelf", "key": "recent", "data": "recent", "text": "Recently played" },
+      { "type": "music-shelf", "key": "favorites", "data": "favorites", "text": "Favorites" },
+      { "type": "music-shelf", "key": "albums", "data": "albums", "text": "Albums in your library" },
+      { "type": "music-shelf", "key": "library", "data": "library.tracks", "text": "From your library" }
+    ]
+  }
+}
